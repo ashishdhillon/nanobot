@@ -9,6 +9,7 @@ import { RemoteInstances } from "@/components/remote/RemoteInstances";
 import { useRemoteConnections } from "@/components/remote/remote-context";
 import { LazyRemoteConnectionsPage } from "@/components/remote/LazyRemoteConnectionsPage";
 import { isChannelChatAlias } from "@/lib/session-identity";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { invalidateToolsCatalog } from "@/lib/tools-catalog-cache";
 import { StartupShell } from "@/components/StartupShell";
 import type { ComposerDraftStore } from "@/lib/composer-draft";
@@ -331,7 +332,10 @@ function Shell({
     writeSessionUpdateChatIds(updatedChatIds);
   }, [updatedChatIds]);
 
-  useEffect(() => client.onReady(() => invalidateToolsCatalog(client)), [client]);
+  useEffect(() => client.onReady(() => {
+    invalidateToolsCatalog(client);
+    invalidateClientCaches(client);
+  }), [client]);
 
   const activeSession = useMemo<ChatSummary | null>(() => {
     if (!activeKey) return null;
