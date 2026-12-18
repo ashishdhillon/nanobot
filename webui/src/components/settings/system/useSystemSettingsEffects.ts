@@ -10,15 +10,23 @@ import { catalogRequestErrorMessage } from "@/components/settings/system/catalog
 import { registerAppsCatalogRetry } from "@/components/settings/system/systemSettingsHelpers";
 import type { SystemSettingsState } from "@/components/settings/system/useSystemSettingsState";
 import {
+  AUTOMATION_BINDINGS_CHANGED,
   fetchAutomations,
   fetchNanobotFeatures,
 } from "@/lib/api";
+import {
+  AUTOMATIONS_TTL_MS,
+  invalidateAutomationChatsCache,
+  NANOBOT_FEATURES_CHANNELS_TTL_MS,
+  NANOBOT_FEATURES_TTL_MS,
+} from "@/lib/settings-system-cache";
 import type { McpPresetInfo, RestartState, SettingsPayload } from "@/lib/types";
 
 interface SystemSettingsEffectsOptions {
   latestSettings: RefObject<SettingsPayload>;
   applyRestartState: (payload: Partial<RestartState>) => void;
   state: SystemSettingsState;
+  client: object;
   activeSection: SettingsSectionKey;
   getToken: () => string;
   pageVisible: boolean;
@@ -29,6 +37,7 @@ const mcpNeedsRefresh = (preset: McpPresetInfo) => preset.proxy_apply_status ===
 
 export function useSystemSettingsEffects({
   state,
+  client,
   activeSection,
   getToken,
   pageVisible,
@@ -38,11 +47,14 @@ export function useSystemSettingsEffects({
   const { t } = useTranslation();
   const {
     automationRevision,
+    automationsInvalidation,
+    automationsResource,
+    featuresInvalidation,
+    featuresResource,
     mcpOAuthAbortRef,
     mcpOAuthFlowRef,
     mcpOAuthPollTimerRef,
     mountedRef,
-    setAutomations,
     setAutomationsError,
     setAutomationsLoading,
     toolsCatalog,
@@ -51,7 +63,6 @@ export function useSystemSettingsEffects({
     setCliAppsLoading,
     setMcpError,
     setMcpPresetsLoading,
-    setNanobotFeatures,
     setNanobotFeaturesError,
     setNanobotFeaturesLoading,
   } = state;
@@ -82,6 +93,17 @@ export function useSystemSettingsEffects({
     setCliAppsError(null);
     setMcpError(null);
   }, [toolsCatalog]);
+
+  useEffect(() => {
+    const onAutomationBindingsChanged = () => {
+      automationsResource.invalidate();
+      invalidateAutomationChatsCache(client);
+    };
+    window.addEventListener(AUTOMATION_BINDINGS_CHANGED, onAutomationBindingsChanged);
+    return () => {
+      window.removeEventListener(AUTOMATION_BINDINGS_CHANGED, onAutomationBindingsChanged);
+    };
+  }, [automationsResource, client]);
 
   const cliPending = Boolean(state.cliApps?.catalog_refresh_pending);
   const mcpConnecting = Boolean(state.mcpPresets?.presets.some(mcpNeedsRefresh));
@@ -131,17 +153,18 @@ export function useSystemSettingsEffects({
       return;
     }
     let cancelled = false;
-    let refreshing = false;
     let readError: string | null = null;
-    const refresh = async (showLoading = false): Promise<void> => {
-      if (refreshing) return;
-      refreshing = true;
+    const ttlMs = activeSection === "channels" ? NANOBOT_FEATURES_CHANNELS_TTL_MS : NANOBOT_FEATURES_TTL_MS;
+
+    const refresh = async (showLoading = false, force = false): Promise<void> => {
       const previous = latestSettings.current;
       if (showLoading) setNanobotFeaturesLoading(true);
       try {
-        const payload = await fetchNanobotFeatures(getToken());
+        const payload = await featuresResource.load(
+          () => fetchNanobotFeatures(getToken()),
+          { ttlMs, force },
+        );
         if (!cancelled) {
-          setNanobotFeatures(payload);
           if (latestSettings.current === previous) applyRestartState(payload);
           if (readError) {
             const recovered = readError;
@@ -156,28 +179,41 @@ export function useSystemSettingsEffects({
           setNanobotFeaturesError(message);
         }
       } finally {
-        refreshing = false;
         if (!cancelled && showLoading) setNanobotFeaturesLoading(false);
       }
     };
-    void refresh(true);
+
+    const hasCached = featuresResource.getSnapshot().hasData;
+    setNanobotFeaturesLoading(!hasCached);
+    if (!featuresResource.isFresh(ttlMs)) {
+      void refresh(!hasCached, false);
+    }
+
     const interval = activeSection === "channels"
-      ? window.setInterval(() => void refresh(false), 5000)
+      ? window.setInterval(() => void refresh(false, true), NANOBOT_FEATURES_CHANNELS_TTL_MS)
       : null;
     const refreshOnFocus = () => {
       if (activeSection === "channels" && document.visibilityState !== "hidden") {
-        void refresh(false);
+        void refresh(false, true);
       }
     };
     window.addEventListener("focus", refreshOnFocus);
-    document.addEventListener("visibilitychange", refreshOnFocus);
     return () => {
       cancelled = true;
       if (interval !== null) window.clearInterval(interval);
       window.removeEventListener("focus", refreshOnFocus);
-      document.removeEventListener("visibilitychange", refreshOnFocus);
     };
-  }, [activeSection, getToken, pageVisible, latestSettings, applyRestartState]);
+  }, [
+    activeSection,
+    applyRestartState,
+    featuresInvalidation,
+    featuresResource,
+    getToken,
+    latestSettings,
+    pageVisible,
+    setNanobotFeaturesError,
+    setNanobotFeaturesLoading,
+  ]);
 
   useEffect(() => {
     if (activeSection !== "apps" || !pageVisible) return;
@@ -219,53 +255,67 @@ export function useSystemSettingsEffects({
 
   const refreshAutomations = useCallback(
     async (showLoading = false) => {
-      if (showLoading) setAutomationsLoading(true);
+      const showSkeleton = showLoading && !automationsResource.getSnapshot().hasData;
+      if (showSkeleton) setAutomationsLoading(true);
       try {
         const revision = automationRevision.current;
-        const payload = await fetchAutomations(getToken());
+        await automationsResource.load(() => fetchAutomations(getToken()), { force: true });
         if (automationRevision.current !== revision) return;
-        setAutomations(payload);
         setAutomationsError(null);
       } catch (err) {
         setAutomationsError((err as Error).message);
       } finally {
-        if (showLoading) setAutomationsLoading(false);
+        if (showSkeleton) setAutomationsLoading(false);
       }
     },
-    [automationRevision, getToken],
+    [automationRevision, automationsResource, getToken, setAutomationsError, setAutomationsLoading],
   );
 
   useEffect(() => {
     if (activeSection !== "automations" || !pageVisible) return;
     let cancelled = false;
-    let refreshing = false;
-    const refresh = async (showLoading = false) => {
-      if (cancelled || refreshing) return;
-      refreshing = true;
+    const refresh = async (showLoading = false, force = false) => {
+      if (cancelled) return;
       if (showLoading) setAutomationsLoading(true);
       try {
         const revision = automationRevision.current;
-        const payload = await fetchAutomations(getToken());
+        await automationsResource.load(
+          () => fetchAutomations(getToken()),
+          { ttlMs: AUTOMATIONS_TTL_MS, force },
+        );
         if (cancelled || automationRevision.current !== revision) return;
-        setAutomations(payload);
         setAutomationsError(null);
       } catch (err) {
         if (!cancelled) setAutomationsError((err as Error).message);
       } finally {
-        refreshing = false;
         if (!cancelled && showLoading) setAutomationsLoading(false);
       }
     };
-    void refresh(true);
-    const interval = window.setInterval(() => void refresh(false), 5000);
-    const refreshOnFocus = () => void refresh(false);
+
+    const hasCached = automationsResource.getSnapshot().hasData;
+    setAutomationsLoading(!hasCached);
+    if (!automationsResource.isFresh(AUTOMATIONS_TTL_MS)) {
+      void refresh(!hasCached, false);
+    }
+
+    const interval = window.setInterval(() => void refresh(false, true), AUTOMATIONS_TTL_MS);
+    const refreshOnFocus = () => void refresh(false, true);
     window.addEventListener("focus", refreshOnFocus);
     return () => {
       cancelled = true;
       window.clearInterval(interval);
       window.removeEventListener("focus", refreshOnFocus);
     };
-  }, [activeSection, automationRevision, getToken, pageVisible]);
+  }, [
+    activeSection,
+    automationRevision,
+    automationsInvalidation,
+    automationsResource,
+    getToken,
+    pageVisible,
+    setAutomationsError,
+    setAutomationsLoading,
+  ]);
 
   return { refreshAutomations };
 }

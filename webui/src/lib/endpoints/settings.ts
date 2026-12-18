@@ -2,10 +2,33 @@ import type {
   ImageGenerationSettingsUpdate, NetworkSafetySettingsUpdate, SettingsPayload,
   TranscriptionSettingsUpdate, WebSearchSettingsUpdate,
 } from "../types";
+import { createClientSwrResource } from "../client-swr-cache";
 import { fetchWithTimeout } from "../http";
 import { type WebUIMutationTransport, request, mutation, ApiError } from "./transport";
 
+export const SETTINGS_CACHE_TTL_MS = 15_000;
+
 const settingsReads = new WeakMap<WebUIMutationTransport, Map<string, Promise<SettingsPayload>>>();
+const settingsCache = createClientSwrResource<SettingsPayload>({ ttlMs: SETTINGS_CACHE_TTL_MS });
+
+export function getCachedSettings(scope: WebUIMutationTransport): SettingsPayload | undefined {
+  return settingsCache.peek(scope)?.peek();
+}
+
+export function subscribeSettingsCache(
+  scope: WebUIMutationTransport,
+  listener: () => void,
+): () => void {
+  return settingsCache.get(scope).subscribe(listener);
+}
+
+export function seedSettingsCache(scope: WebUIMutationTransport, payload: SettingsPayload): void {
+  settingsCache.get(scope).set(payload);
+}
+
+export function invalidateSettingsCache(scope: WebUIMutationTransport): void {
+  settingsCache.peek(scope)?.invalidate();
+}
 
 export function fetchSettings(
   token: string,
@@ -22,9 +45,27 @@ export function fetchSettings(
   const key = JSON.stringify([base, token]);
   const pending = reads.get(key);
   if (pending) return pending;
-  const read = load().finally(() => reads.delete(key));
+  const read = load()
+    .then((payload) => {
+      if (base === "") settingsCache.get(scope).set(payload);
+      return payload;
+    })
+    .finally(() => reads.delete(key));
   reads.set(key, read);
   return read;
+}
+
+export function loadCachedSettings(
+  scope: WebUIMutationTransport,
+  getToken: () => string,
+  options: { force?: boolean; base?: string } = {},
+): Promise<SettingsPayload> {
+  const base = options.base ?? "";
+  if (base !== "") return fetchSettings(getToken(), base, scope);
+  return settingsCache.get(scope).load(
+    () => fetchSettings(getToken(), "", scope),
+    { force: options.force === true },
+  );
 }
 
 export function stopGatewayInstance(transport: WebUIMutationTransport): Promise<{ status: "stopping" }> {

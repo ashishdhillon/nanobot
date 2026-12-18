@@ -6,7 +6,7 @@ import { ModelFallbackNotice } from "@/components/thread/ModelFallbackNotice";
 import { modelPresetOptionsFromSettings, toModelBadgeInfo } from "@/components/thread/model-preset";
 import { isImageRequestFailure, resolveModelRequestFailureCopy } from "@/lib/model-request-failure";
 import type { useNanobotStream } from "@/hooks/useNanobotStream";
-import { fetchSettings } from "@/lib/api";
+import { fetchSettings, loadCachedSettings } from "@/lib/api";
 import type { ChatSummary, SettingsPayload } from "@/lib/types";
 import { switchModelPreset } from "@/lib/switch-model-preset";
 import { providerDisplayLabel } from "@/lib/provider-brand";
@@ -136,25 +136,28 @@ export function useThreadModel({
     ? t("thread.composer.configureModel")
     : modelBadge.label;
 
-  const refreshModelSettings = useCallback(async () => {
+  const refreshModelSettings = useCallback(async (force = false) => {
     try {
-      setSettings(await fetchSettings(getToken()));
+      const payload = force
+        ? await fetchSettings(getToken(), "", client)
+        : await loadCachedSettings(client, getToken);
+      setSettings(payload);
     } catch {
       if (!settingsSnapshot) setSettings(null);
     }
-  }, [getToken, settingsSnapshot]);
+  }, [client, getToken, settingsSnapshot]);
 
   useEffect(() => {
     if (settingsSnapshot) {
       setSettings(settingsSnapshot);
       return;
     }
-    if (!settingsLoading) void refreshModelSettings();
+    if (!settingsLoading) void refreshModelSettings(false);
   }, [refreshModelSettings, settingsLoading, settingsSnapshot]);
 
   useEffect(() => {
     return client.onRuntimeModelUpdate(() => {
-      void refreshModelSettings();
+      void refreshModelSettings(true);
     });
   }, [client, refreshModelSettings]);
 

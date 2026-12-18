@@ -2,8 +2,9 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenUsageOverview } from "@/components/settings/TokenUsageOverview";
 import { TokenUsagePage } from "@/components/settings/TokenUsagePage";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 
-const client = {};
+let client = {};
 const getToken = () => "tok";
 vi.mock("@/providers/ClientProvider", () => ({ useClient: () => ({ client, getToken }) }));
 
@@ -17,6 +18,7 @@ async function settle() {
 
 describe("Token usage loading", () => {
   beforeEach(() => {
+    client = {};
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-09-09T12:00:00Z"));
   });
@@ -187,5 +189,88 @@ describe("Token usage loading", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("retains cached usage across Usage/Overview remounts without skeleton flicker and revalidates conditionally via 304", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers["If-None-Match"]) {
+        return { status: 304 } as Response;
+      }
+      return json(String(input).includes("details=true") ? models : overview);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 1. Cold visit to Usage page loads details=true.
+    const first = render(<TokenUsagePage timeZone="UTC" />);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("30-day volume")).toBeInTheDocument();
+    first.unmount();
+
+    // 2. Switching immediately back to Usage within 5s TTL renders cached studio with zero skeleton and zero fetches.
+    const revisit = render(<TokenUsagePage timeZone="UTC" />);
+    expect(revisit.container.querySelector("[data-usage-studio-skeleton]")).toBeNull();
+    expect(screen.getByText("30-day volume")).toBeInTheDocument();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    revisit.unmount();
+
+    // 3. Switching to Overview within 5s TTL reuses the cached models superset with zero card skeleton and zero fetches.
+    const overviewView = render(<TokenUsageOverview timeZone="UTC" />);
+    expect(overviewView.container.querySelector("[data-usage-card-skeleton]")).toBeNull();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    overviewView.unmount();
+
+    // 4. After 5s TTL expires, revisiting Usage renders immediately without skeleton and revalidates conditionally with If-None-Match.
+    await act(async () => vi.advanceTimersByTimeAsync(5_001));
+    const staleRevisit = render(<TokenUsagePage timeZone="UTC" />);
+    expect(staleRevisit.container.querySelector("[data-usage-studio-skeleton]")).toBeNull();
+    expect(screen.getByText("30-day volume")).toBeInTheDocument();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/settings/usage?details=true", expect.objectContaining({
+      headers: { Authorization: "Bearer tok", "If-None-Match": 'W/"models"' },
+    }));
+
+    // 5. Gateway reconnect (invalidateClientCaches) revalidates in background without flashing skeleton.
+    await act(async () => {
+      invalidateClientCaches(client);
+    });
+    await settle();
+    expect(staleRevisit.container.querySelector("[data-usage-studio-skeleton]")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    staleRevisit.unmount();
+
+    // 6. Changing timeZone uses a distinct scope bucket and fetches fresh data.
+    const nextTz = render(<TokenUsagePage timeZone="Asia/Shanghai" />);
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    nextTz.unmount();
+  });
+
+  it("renders Usage progressively from cached Overview data without flashing the full studio skeleton", async () => {
+    let resolveModels!: (res: Response) => void;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("details=true")) {
+        return new Promise<Response>((resolve) => { resolveModels = resolve; });
+      }
+      return Promise.resolve(json(overview));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const overviewView = render(<TokenUsageOverview timeZone="UTC" />);
+    await settle();
+    overviewView.unmount();
+
+    const usageView = render(<TokenUsagePage timeZone="UTC" />);
+    // KPI grid renders immediately from cached overview while only details=true loads.
+    expect(usageView.container.querySelector("[data-usage-studio-skeleton]")).toBeNull();
+    expect(screen.getByText("30-day volume")).toBeInTheDocument();
+
+    resolveModels(json(models));
+    await settle();
+    expect(screen.getByText("No model breakdown available.")).toBeInTheDocument();
   });
 });

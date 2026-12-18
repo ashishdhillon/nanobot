@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import {
   Check,
@@ -35,7 +35,8 @@ import { Input } from "@/components/ui/input";
 import { LocalToastViewport, PersistentToast, ToastViewport, useToast } from "@/components/ui/toast";
 import { ToggleButton, ToggleButtonSkeleton } from "@/components/ui/toggle-button";
 import { deleteSkill, fetchSkillDetail, updateSkillEnabled } from "@/lib/api";
-import { notifySkillsChanged, requestSkillsRefresh } from "@/lib/skill-events";
+import { notifySkillsChanged, requestSkillsRefresh, SKILLS_REFRESH_EVENT, type SkillsRefreshEventDetail } from "@/lib/skill-events";
+import { skillDetailCache } from "@/lib/skills-cache";
 import type { MarketplaceProvider, SkillDetail, SkillSummary } from "@/lib/types";
 import { Scrollbar } from "@/components/ui/scrollbar";
 import { cn } from "@/lib/utils";
@@ -163,12 +164,12 @@ export function SkillsCatalogPage({ skills: confirmedSkills, loading = false, er
           {view === "installed" ? (
             <section className="overflow-hidden rounded-panel bg-settings-surface pt-3">
               <SearchSummary query={normalizedQuery} count={filteredSkills.length} pending={loading || error || searchPending} />
-              {loading ? (
+              {loading && !skills.length ? (
                 <CatalogSkeleton label={t("settings.skills.loading")} layout="skills" />
               ) : error ? (
                 <div className="space-y-3 px-4 py-8 text-center text-sm">
                   <p role="alert" className="text-destructive">{t("settings.skills.catalogLoadFailed")}</p>
-                  <Button type="button" variant="outline" size="sm" onClick={requestSkillsRefresh}>
+                  <Button type="button" variant="outline" size="sm" onClick={() => requestSkillsRefresh()}>
                     {t("settings.skills.retry")}
                   </Button>
                 </div>
@@ -330,8 +331,15 @@ function SkillDetailSheet({
 }) {
   const { client, getToken } = useClient();
   const { t } = useTranslation();
-  const [detail, setDetail] = useState<SkillDetail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const detailCache = useMemo(() => skillDetailCache.get(client), [client]);
+  const skillName = skill?.name ?? null;
+  const [detail, setDetail] = useState<SkillDetail | null>(
+    () => (skillName ? detailCache.peek(skillName) ?? null : null),
+  );
+  const [loading, setLoading] = useState(
+    () => Boolean(open && skillName && !detailCache.peek(skillName)),
+  );
+  const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [submitting, setActionBusy] = useState(false);
   const actionBusy = submitting || preview !== undefined;
@@ -352,26 +360,53 @@ function SkillDetailSheet({
   }, []);
 
   useEffect(() => {
-    if (!open || !skill) return;
+    const onSkillsRefresh = (event: Event) => {
+      const eventDetail = (event as CustomEvent<SkillsRefreshEventDetail | undefined>).detail;
+      if (eventDetail?.passive) return;
+      detailCache.invalidate();
+    };
+    window.addEventListener(SKILLS_REFRESH_EVENT, onSkillsRefresh);
+    return () => window.removeEventListener(SKILLS_REFRESH_EVENT, onSkillsRefresh);
+  }, [detailCache]);
+
+  useEffect(() => {
+    if (!open || !skillName) return;
     let cancelled = false;
-    setLoading(true);
-    setLoadFailed(false);
+    const cached = detailCache.peek(skillName) ?? null;
+    if (cached) setDetail(cached);
     setDeleteOpen(false);
     setDescriptionExpanded(false);
-    fetchSkillDetail(getToken(), skill.name)
+    const force = refreshKey > 0;
+    if (!force && cached && detailCache.isFresh(skillName)) {
+      setLoading(false);
+      setRefreshing(false);
+      setLoadFailed(false);
+      return;
+    }
+    setLoadFailed(false);
+    if (!cached) setLoading(true);
+    if (force) setRefreshing(true);
+    detailCache
+      .load(skillName, () => fetchSkillDetail(getToken(), skillName), { force })
       .then((payload) => {
-        if (!cancelled) setDetail(payload);
+        if (!cancelled) {
+          setDetail(payload);
+          setLoadFailed(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) setLoadFailed(true);
+        if (!cancelled && (force || !detailCache.peek(skillName))) setLoadFailed(true);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [getToken, open, refreshKey, skill]);
+  }, [detailCache, getToken, open, refreshKey, skillName]);
 
   if (!skill) return null;
 
@@ -395,8 +430,12 @@ function SkillDetailSheet({
       const payload = await updateSkillEnabled(client, targetName, nextEnabled);
       notifySkillsChanged(payload);
       const updated = payload.skills.find((item) => item.name === targetName);
-      if (updated && mountedRef.current) {
-        setDetail((current) => current ? { ...current, ...updated } : current);
+      if (updated) {
+        const existing = detailCache.peek(targetName);
+        if (existing) detailCache.set(targetName, { ...existing, ...updated });
+        if (mountedRef.current) {
+          setDetail((current) => current ? { ...current, ...updated } : current);
+        }
       }
     } catch (reason) {
       onReportError(
@@ -412,7 +451,7 @@ function SkillDetailSheet({
     }
   };
 
-  const canDelete = deleteOpen && deletable && !loading && !actionBusy && confirmation === activeSkill.name;
+  const canDelete = deleteOpen && deletable && !(loading && !detail) && !refreshing && !actionBusy && confirmation === activeSkill.name;
   const removeSkill = async () => {
     if (!canDelete) return;
     const targetName = activeSkill.name;
@@ -421,6 +460,7 @@ function SkillDetailSheet({
     patchSkill(targetName, "remove");
     try {
       const payload = await deleteSkill(client, targetName);
+      detailCache.delete(targetName);
       notifySkillsChanged(payload);
       if (mountedRef.current) onOpenChange(false);
     } catch (reason) {
@@ -559,7 +599,7 @@ function SkillDetailSheet({
                               defaultValue: "Enable {{name}}",
                             })
                       }
-                      disabled={actionBusy || loading}
+                      disabled={actionBusy || refreshing || (loading && !detail)}
                       onChange={() => void toggleEnabled()}
                     />
                   </div>
@@ -574,7 +614,7 @@ function SkillDetailSheet({
                     {detail ? (
                       <RequirementsSection
                         detail={detail}
-                        checking={loading}
+                        checking={refreshing || (loading && !detail)}
                         onRefresh={() => setRefreshKey((value) => value + 1)}
                         onReportError={onReportError}
                       />
@@ -599,7 +639,7 @@ function SkillDetailSheet({
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={actionBusy || loading}
+                        disabled={actionBusy || refreshing || (loading && !detail)}
                         ref={deleteButton}
                         onClick={() => { setConfirmation(""); setDeleteOpen(true); }}
                         className={cn(

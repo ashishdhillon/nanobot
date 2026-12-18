@@ -282,7 +282,7 @@ function RuntimeSettingsInner({
           >
             <BlurMorph
               contentKey={
-                capabilitiesLoading
+                capabilitiesLoading && !langfuseFeature
                   ? "loading"
                   : langfuseFeature?.installed
                     ? settings.observability?.configured
@@ -294,7 +294,7 @@ function RuntimeSettingsInner({
               }
               inline
             >
-              {capabilitiesLoading ? (
+              {capabilitiesLoading && !langfuseFeature ? (
                 <LoadingRing className="h-4 w-4 text-muted-foreground" />
               ) : langfuseFeature?.installed ? (
                 <StatusPill tone={settings.observability?.configured ? "success" : "neutral"}>

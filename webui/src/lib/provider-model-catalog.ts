@@ -1,5 +1,11 @@
 import { fetchProviderModels } from "@/lib/api";
-import type { ProviderModelsPayload } from "@/lib/types";
+import { registerClientCacheInvalidator } from "@/lib/client-swr-cache";
+import type { ProviderModelsPayload, SettingsPayload } from "@/lib/types";
+
+export const PROVIDER_MODEL_CATALOG_TTL_MS = 30_000;
+
+type TokenSource = string | (() => string);
+const readToken = (source: TokenSource): string => (typeof source === "function" ? source() : source);
 
 interface CatalogSnapshot {
   payload: ProviderModelsPayload | null;
@@ -16,34 +22,84 @@ function catalogFailed(payload: ProviderModelsPayload): boolean {
     || payload.source === "stale" || payload.source === "fallback";
 }
 
-function createCatalog(token: string, provider: string) {
+function stableJson(value: unknown): string {
+  if (!value || typeof value !== "object") return JSON.stringify(value ?? null);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, item]) => `${JSON.stringify(key)}:${stableJson(item)}`);
+  return `{${entries.join(",")}}`;
+}
+
+export function providerModelCatalogSignature(
+  providerRow: SettingsPayload["providers"][number] | undefined,
+): string {
+  if (!providerRow) return "";
+  return JSON.stringify([
+    providerRow.name,
+    providerRow.configured,
+    providerRow.auth_type ?? "",
+    providerRow.api_base ?? "",
+    providerRow.api_key_hint ?? "",
+    providerRow.use_proxy ?? null,
+    stableJson(providerRow.extra_headers),
+    stableJson(providerRow.extra_query),
+    providerRow.region ?? "",
+    providerRow.profile ?? "",
+    providerRow.model_catalog ?? "",
+    providerRow.api ?? "",
+  ]);
+}
+
+function createCatalog(tokenSource: TokenSource, provider: string, ttlMs = 0) {
   let snapshot: CatalogSnapshot = { payload: null, pending: false, failed: false };
+  let updatedAt = -Infinity;
+  let revision = 0;
   let request: Promise<void> | null = null;
   const listeners = new Set<() => void>();
   const publish = () => listeners.forEach((listener) => listener());
 
+  const isFresh = () => (
+    ttlMs > 0
+    && isCatalogAvailable(snapshot.payload)
+    && !snapshot.failed
+    && Date.now() - updatedAt < ttlMs
+  );
+
   const load = (refresh = false): Promise<void> => {
+    if (!refresh && isFresh()) return Promise.resolve();
     if (request) return request;
+    const reqRevision = revision;
     snapshot = { ...snapshot, pending: true };
     publish();
-    request = fetchProviderModels(token, provider, "", { refresh })
+    const currentRequest = fetchProviderModels(readToken(tokenSource), provider, "", { refresh })
       .then((payload) => {
+        if (reqRevision !== revision) return;
         const retainCatalog = payload.status === "error"
           && payload.error_kind !== "auth_required" && isCatalogAvailable(snapshot.payload);
+        const failed = catalogFailed(payload);
+        if (!failed && isCatalogAvailable(payload)) {
+          updatedAt = Date.now();
+        } else if (!retainCatalog) {
+          updatedAt = -Infinity;
+        }
         snapshot = {
           payload: retainCatalog ? snapshot.payload : payload,
           pending: true,
-          failed: catalogFailed(payload),
+          failed,
         };
       }, () => {
+        if (reqRevision !== revision) return;
         snapshot = { ...snapshot, failed: true };
       })
       .finally(() => {
-        request = null;
+        if (request === currentRequest) request = null;
+        if (reqRevision !== revision) return;
         snapshot = { ...snapshot, pending: false };
         publish();
       });
-    return request;
+    request = currentRequest;
+    return currentRequest;
   };
 
   return {
@@ -53,29 +109,132 @@ function createCatalog(token: string, provider: string) {
       return () => { listeners.delete(listener); };
     },
     load,
+    invalidate: () => {
+      revision += 1;
+      updatedAt = -Infinity;
+      request = null;
+      if (snapshot.pending) {
+        snapshot = { ...snapshot, pending: false };
+        publish();
+      }
+    },
   };
 }
 
-type Catalog = ReturnType<typeof createCatalog>;
+export type ProviderModelCatalog = ReturnType<typeof createCatalog>;
 
-// A full settings response replaces provider rows, including after logging back
-// into the same account. Usage updates retain them. Weak keys release catalogs
-// belonging to superseded configurations without persisting browser-side data.
-const catalogs = new WeakMap<object, Map<string, Catalog>>();
+// Legacy fallback for standalone pickers without a ClientProvider.
+const revisionCatalogs = new WeakMap<object, Map<string, ProviderModelCatalog>>();
 
-export function getProviderModelCatalog(revision: object, token: string, provider: string): Catalog {
-  let entries = catalogs.get(revision);
+export function getProviderModelCatalog(
+  revision: object,
+  token: TokenSource,
+  provider: string,
+): ProviderModelCatalog {
+  let entries = revisionCatalogs.get(revision);
   if (!entries) {
     entries = new Map();
-    catalogs.set(revision, entries);
+    revisionCatalogs.set(revision, entries);
   }
-  const key = JSON.stringify([token, provider]);
+  const key = JSON.stringify([typeof token === "string" ? token : null, provider]);
   let catalog = entries.get(key);
   if (!catalog) {
-    catalog = createCatalog(token, provider);
+    catalog = createCatalog(token, provider, 0);
     entries.set(key, catalog);
   }
   return catalog;
+}
+
+interface ClientProviderCatalogStore {
+  entries: Map<string, { provider: string; catalog: ProviderModelCatalog }>;
+  generation: number;
+  providerGenerations: Map<string, number>;
+  listeners: Set<() => void>;
+}
+
+const clientCatalogs = new WeakMap<object, ClientProviderCatalogStore>();
+
+function getClientCatalogStore(client: object): ClientProviderCatalogStore {
+  let store = clientCatalogs.get(client);
+  if (store) return store;
+  store = {
+    entries: new Map(),
+    generation: 0,
+    providerGenerations: new Map(),
+    listeners: new Set(),
+  };
+  clientCatalogs.set(client, store);
+  registerClientCacheInvalidator(client, () => {
+    invalidateProviderModelCatalog(client);
+  });
+  return store;
+}
+
+export function getClientProviderModelCatalog(
+  client: object,
+  token: TokenSource,
+  provider: string,
+  signature: string,
+): ProviderModelCatalog {
+  const store = getClientCatalogStore(client);
+  const providerGeneration = store.providerGenerations.get(provider) ?? 0;
+  const key = JSON.stringify([
+    typeof token === "string" ? token : null,
+    provider,
+    signature,
+    providerGeneration,
+  ]);
+  let existing = store.entries.get(key);
+  if (!existing) {
+    existing = {
+      provider,
+      catalog: createCatalog(token, provider, PROVIDER_MODEL_CATALOG_TTL_MS),
+    };
+    store.entries.set(key, existing);
+  }
+  return existing.catalog;
+}
+
+/**
+ * Invalidate cached provider model catalogs for `client`.
+ * - Passing `provider` drops that provider's entries (clearing `auth_required` after re-login).
+ * - Omitting `provider` marks all entries stale (retaining healthy lists for SWR on reconnect/proxy change).
+ */
+export function invalidateProviderModelCatalog(client: object, provider?: string): void {
+  const store = clientCatalogs.get(client);
+  if (!store) return;
+  if (provider) {
+    store.providerGenerations.set(provider, (store.providerGenerations.get(provider) ?? 0) + 1);
+    for (const [key, entry] of store.entries) {
+      if (entry.provider === provider) {
+        entry.catalog.invalidate();
+        store.entries.delete(key);
+      }
+    }
+  } else {
+    store.generation += 1;
+    for (const entry of store.entries.values()) {
+      entry.catalog.invalidate();
+    }
+  }
+  for (const listener of [...store.listeners]) listener();
+}
+
+export function subscribeProviderModelCatalogInvalidation(
+  client: object,
+  listener: () => void,
+): () => void {
+  const store = getClientCatalogStore(client);
+  store.listeners.add(listener);
+  return () => {
+    store.listeners.delete(listener);
+  };
+}
+
+export function getProviderModelCatalogGeneration(client: object, provider: string): number {
+  const store = clientCatalogs.get(client);
+  if (!store) return 0;
+  return (store.providerGenerations.get(provider) ?? 0) + store.generation * 1_000_000;
 }
 
 export function codexModelKey(model: string) {

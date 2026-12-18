@@ -4,7 +4,10 @@ import type { CliAppsPayload, McpPresetsPayload } from "./types";
 
 export const TOOLS_CATALOG_TTL_MS = 30_000;
 
-function createToolsCatalog(token: string) {
+type TokenSource = string | (() => string);
+const readToken = (source: TokenSource): string => (typeof source === "function" ? source() : source);
+
+function createToolsCatalog(tokenSource: TokenSource) {
   let snapshot: { cliApps: CliAppsPayload | null; mcpPresets: McpPresetsPayload | null; invalidation: number } = {
     cliApps: null, mcpPresets: null, invalidation: 0,
   };
@@ -35,7 +38,7 @@ function createToolsCatalog(token: string) {
   function loadMcpPresets(): Promise<void> {
     if (mcpRequest) return mcpRequest;
     const revision = mcpRevision;
-    const request = fetchMcpPresets(token).then(payload => {
+    const request = fetchMcpPresets(readToken(tokenSource)).then(payload => {
       if (revision === mcpRevision) setMcpPresets(payload);
     }, error => {
       if (revision === mcpRevision) {
@@ -76,7 +79,7 @@ function createToolsCatalog(token: string) {
     loadCliApps(): Promise<void> {
       if (cliRequest) return cliRequest;
       const revision = cliRevision;
-      const request = fetchCliApps(token).then(payload => {
+      const request = fetchCliApps(readToken(tokenSource)).then(payload => {
         // A mutation response supersedes an earlier catalog read.
         if (revision === cliRevision) setCliApps(payload);
       }, error => {
@@ -105,14 +108,17 @@ function createToolsCatalog(token: string) {
 
 // App creates a client per host connection. Keep only its current auth scope;
 // superseded clients and credentials never persist in browser storage.
-const catalogs = new WeakMap<object, { token: string; catalog: ToolsCatalog }>();
+// Callers passing a lazy `getToken` callback survive routine pre-expiry token
+// renewal on the same client; string callers retain strict per-token isolation.
+const catalogs = new WeakMap<object, { token: string | null; catalog: ToolsCatalog }>();
 export type ToolsCatalog = ReturnType<typeof createToolsCatalog>;
 
-export function getToolsCatalog(client: object, token: string): ToolsCatalog {
+export function getToolsCatalog(client: object, token: TokenSource): ToolsCatalog {
   const existing = catalogs.get(client);
-  if (existing?.token === token) return existing.catalog;
+  const pinnedToken = typeof token === "string" ? token : null;
+  if (existing && existing.token === pinnedToken) return existing.catalog;
   const catalog = createToolsCatalog(token);
-  catalogs.set(client, { token, catalog });
+  catalogs.set(client, { token: pinnedToken, catalog });
   return catalog;
 }
 

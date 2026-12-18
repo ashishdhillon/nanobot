@@ -6,7 +6,8 @@ import { WorkspaceTopBar } from "@/components/session/WorkspaceTopBar";
 import { workspaceTopBarProps } from "@/tests/fixtures/workspace-top-bar";
 import { AboutSettings } from "@/components/settings/overview/OverviewSettings";
 import { ClientProvider } from "@/providers/ClientProvider";
-import { useVersionCheck } from "@/providers/VersionCheckProvider";
+import { useVersionCheck, VERSION_CHECK_TTL_MS } from "@/providers/VersionCheckProvider";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { NanobotClient } from "@/lib/nanobot-client";
 import { jsonResponse, settingsPayload } from "@/tests/settings-test-utils";
 
@@ -90,7 +91,7 @@ describe("Workspace update entry", () => {
     fireEvent.click(screen.getByRole("button", { name: "Update available v0.3.6" }));
     fireEvent.click(screen.getByRole("button", { name: "View details" }));
     expect(await screen.findByRole("link", { name: "Installation guide" })).toHaveAttribute("href", "https://github.com/HKUDS/nanobot#-install");
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher).toHaveBeenCalledWith("/api/settings/version-check", expect.any(Object));
 
     resetScenario();
@@ -107,10 +108,10 @@ describe("Workspace update entry", () => {
     expect(await screen.findByRole("button", { name: /^Update$/ })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Update available v0.3.6" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Dismiss update notice" })).toBeNull();
-    expect(dismissFetcher).toHaveBeenCalledTimes(2);
+    expect(dismissFetcher).toHaveBeenCalledTimes(1);
   });
 
-  it("automatically checks each About entry, shares an in-flight check and retries failures without a loading delay", async () => {
+  it("reuses fresh About check without flashing Checking, revalidates quietly after TTL, and forces explicit retries", async () => {
     let resolve!: (response: Response) => void;
     const fetcher = vi.fn().mockImplementation(() => new Promise<Response>(done => { resolve = done; }));
     vi.stubGlobal("fetch", fetcher);
@@ -128,17 +129,41 @@ describe("Workspace update entry", () => {
     await act(async () => resolve(jsonResponse({ updateAvailable: null })));
     expect(screen.getByText("You're up to date")).toBeVisible();
 
+    // Re-entering About within TTL reuses cached status with zero Checking flicker and zero fetches.
     mounted.rerender(surface(false));
     mounted.rerender(surface(true));
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("status")).toHaveTextContent("Checking");
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(screen.getByText("You're up to date")).toBeVisible();
+    expect(screen.queryByText("Checking")).toBeNull();
+
+    // After TTL expires, re-entering About revalidates in background without hiding known status behind Checking.
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + VERSION_CHECK_TTL_MS + 1);
+    try {
+      mounted.rerender(surface(false));
+      mounted.rerender(surface(true));
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("You're up to date")).toBeVisible();
+      expect(screen.queryByText("Checking")).toBeNull();
+      await act(async () => resolve(jsonResponse({ updateAvailable: null })));
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // Invalidating client caches (e.g. gateway restart) allows revalidation on next entry.
+    act(() => { invalidateClientCaches(client); });
+    mounted.rerender(surface(false));
+    mounted.rerender(surface(true));
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("You're up to date")).toBeVisible();
     await act(async () => resolve(jsonResponse({ updateAvailable: null })));
+
+    // Explicit Check again / Retry always forces a fresh check with Checking status.
     fetcher.mockRejectedValueOnce(new Error("Connection unavailable"));
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     expect(await screen.findByText("Connection unavailable")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(screen.getByRole("status")).toHaveTextContent("Checking");
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(5);
     await act(async () => resolve(jsonResponse(available())));
     expect(screen.getByRole("link", { name: "Installation guide" })).toBeVisible();
   });
@@ -215,5 +240,25 @@ describe("Workspace update entry", () => {
     await act(async () => resolveOld(jsonResponse(available())));
     expect(screen.queryByRole("button", { name: /Update available/ })).toBeNull();
     expect(screen.getByLabelText("Draft")).toHaveValue("Keep this draft");
+  });
+
+  it("preserves version check result and dismissed notice across routine token rotation when authScope is stable", async () => {
+    const fetcher = vi.fn(async () => jsonResponse(available()));
+    vi.stubGlobal("fetch", fetcher);
+    const rotated = (token: string) => (
+      <ClientProvider client={client} token={token} authScope={1}>
+        <Surface />
+      </ClientProvider>
+    );
+    const { rerender } = render(rotated("token-v1"));
+    fireEvent.click(screen.getByText("Refresh version"));
+    fireEvent.click(await screen.findByRole("button", { name: "Update available v0.3.6" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss update notice" }));
+    expect(screen.queryByRole("button", { name: "Update available v0.3.6" })).toBeNull();
+
+    // Rotating the short-lived token under the same authScope must not re-show dismissed update banners.
+    rerender(rotated("token-v2"));
+    expect(screen.queryByRole("button", { name: "Update available v0.3.6" })).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 });

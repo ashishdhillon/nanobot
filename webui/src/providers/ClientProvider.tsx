@@ -26,6 +26,7 @@ const ClientContext = createContext<ClientContextValue | null>(null);
 export function ClientProvider({
   client,
   token,
+  authScope,
   modelName = null,
   ingressLimits = null,
   webuiCapabilities = [],
@@ -34,6 +35,7 @@ export function ClientProvider({
 }: {
   client: NanobotClient;
   token: string;
+  authScope?: unknown;
   modelName?: string | null;
   ingressLimits?: WebUIIngressLimits | null;
   webuiCapabilities?: string[];
@@ -50,7 +52,7 @@ export function ClientProvider({
 
   return (
     <ClientContext.Provider value={value}>
-      <VersionCheckProvider token={token} client={client}
+      <VersionCheckProvider token={token} getToken={getToken} authScope={authScope} client={client}
         channels={allowUpdateFlow && webuiCapabilities.includes("webui.update-channels.v1")}>
         <UpdateFlowProvider client={client} token={token} enabled={allowUpdateFlow && webuiCapabilities.includes("webui.update-flow.v1")}
           canSettleHandoff={webuiCapabilities.includes("webui.update-jobs.settle-handoff.v1")}>
@@ -59,6 +61,10 @@ export function ClientProvider({
       </VersionCheckProvider>
     </ClientContext.Provider>
   );
+}
+
+export function useOptionalClient(): ClientContextValue | null {
+  return useContext(ClientContext);
 }
 
 export function useClient(): ClientContextValue {

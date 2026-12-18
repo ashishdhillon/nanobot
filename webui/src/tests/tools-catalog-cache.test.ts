@@ -114,4 +114,28 @@ describe("tools catalog cache", () => {
     expect(cache.getSnapshot().cliApps).toEqual(cli);
     expect(cache.cliFresh()).toBe(false);
   });
+
+  it("preserves cached catalogs across routine token rotation when callers pass getToken", async () => {
+    const client = {};
+    let currentToken = "tok-1";
+    const getToken = () => currentToken;
+    const fetchMock = vi.fn(async () => response(cli));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = getToolsCatalog(client, getToken);
+    await first.loadCliApps();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][1]?.headers).toEqual({ Authorization: "Bearer tok-1" });
+
+    currentToken = "tok-2";
+    const rotated = getToolsCatalog(client, getToken);
+    expect(rotated).toBe(first);
+    expect(rotated.getSnapshot().cliApps).toEqual(cli);
+    expect(rotated.cliFresh()).toBe(true);
+
+    invalidateToolsCatalog(client);
+    await rotated.loadCliApps();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetch).mock.calls[1][1]?.headers).toEqual({ Authorization: "Bearer tok-2" });
+  });
 });

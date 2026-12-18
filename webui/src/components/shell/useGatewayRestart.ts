@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { RESTART_ROUTE_KEY, RESTART_STARTED_KEY, rememberRestartRoute } from "@/shell-route";
 import type { useToast } from "@/components/ui/toast";
 import type { ChatSummary, SettingsPayload } from "@/lib/types";
-import { fetchSettings } from "@/lib/endpoints/settings";
+import { loadCachedSettings } from "@/lib/endpoints/settings";
 import type { TFunction } from "i18next";
 import type { NanobotClient } from "@/lib/nanobot-client";
 
@@ -80,7 +80,7 @@ export function useGatewayRestart({
     let cancelled = false;
     let retryTimer: number | undefined;
     const refreshSettings = (generation: number, attempt = 0): void => {
-      void fetchSettings(getToken(), "", client)
+      void loadCachedSettings(client, getToken, { force: true })
         .then((payload) => {
           if (!cancelled && generation === settingsRefreshGenerationRef.current) {
             setSettingsSnapshot(payload);

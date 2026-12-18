@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { TokenUsageCard } from "@/components/settings/TokenUsageCard";
+import { todayInTimeZone } from "@/components/settings/usage-activity";
 import { LocalToastViewport, PersistentToast } from "@/components/ui/toast";
 import { usePageVisibility } from "@/hooks/usePageVisibility";
 import { fetchSettingsUsage } from "@/lib/api";
+import { getUsageScopeCache, USAGE_FRESH_TTL_MS } from "@/lib/settings-usage-cache";
 import type { SettingsPayload } from "@/lib/types";
 import { useClient } from "@/providers/ClientProvider";
 
@@ -20,25 +22,36 @@ export function useUsagePolling({
 }) {
   const { client, getToken } = useClient();
   const pageVisible = usePageVisibility();
-  const [usage, setUsage] = useState(initialUsage);
-  const [loading, setLoading] = useState(() => (details ? !initialUsage?.model_days_30d : !initialUsage));
-  const [error, setError] = useState(false);
-  const cache = useMemo<{ overview?: Usage; models?: Usage }>(
-    () => ({
-      overview: initialUsage,
-      models: initialUsage?.model_days_30d ? initialUsage : undefined,
-    }),
-    [client, initialUsage, timeZone],
+  const dayKey = todayInTimeZone(timeZone);
+  const scopeCache = useMemo(
+    () => getUsageScopeCache(client, timeZone, dayKey),
+    [client, timeZone, dayKey],
   );
+  const overviewSnap = useSyncExternalStore(scopeCache.overview.subscribe, scopeCache.overview.getSnapshot);
+  const modelsSnap = useSyncExternalStore(scopeCache.models.subscribe, scopeCache.models.getSnapshot);
+
+  const initialOverview = initialUsage;
+  const initialModels = initialUsage?.model_days_30d ? initialUsage : undefined;
+  const cachedOverview = overviewSnap.hasData ? overviewSnap.data : initialOverview;
+  const cachedModels = modelsSnap.hasData ? modelsSnap.data : initialModels;
+  const usage = details ? (cachedModels ?? cachedOverview) : (cachedOverview ?? cachedModels);
+  const hasActiveSnapshot = details ? Boolean(cachedModels) : Boolean(cachedOverview ?? cachedModels);
+
+  const [interactiveLoading, setInteractiveLoading] = useState(() => !hasActiveSnapshot);
+  const [error, setError] = useState(false);
   const previousDetails = useRef(details);
   const retryRef = useRef<(() => void) | null>(null);
+  const initialOverviewRef = useRef(initialOverview);
+  initialOverviewRef.current = initialOverview;
+  const initialModelsRef = useRef(initialModels);
+  initialModelsRef.current = initialModels;
 
   useEffect(() => {
-    const cached = details ? (cache.models ?? cache.overview) : cache.overview;
-    setUsage(cached);
-    setLoading(details ? !cache.models : !cache.overview);
-    if (details ? cache.models : cache.overview) setError(false);
-  }, [cache, details]);
+    setInteractiveLoading(!hasActiveSnapshot);
+    if (hasActiveSnapshot) setError(false);
+  }, [scopeCache, details, hasActiveSnapshot]);
+
+  const activeInvalidation = details ? modelsSnap.invalidation : overviewSnap.invalidation;
 
   useEffect(() => {
     const closingDetails = previousDetails.current && !details;
@@ -47,53 +60,80 @@ export function useUsagePolling({
       retryRef.current = null;
       return;
     }
-    if (details && cache.models) setUsage(cache.models);
+
     const controller = new AbortController();
-    let refreshing = false;
-    const refresh = async (interactive: boolean) => {
-      if (refreshing) return;
-      refreshing = true;
-      const key = details ? "models" : "overview";
-      const hasSnapshot = Boolean(cache[key]);
+    let unmounted = false;
+
+    const refresh = async (interactive: boolean, force = false) => {
+      const slot = details ? scopeCache.models : scopeCache.overview;
+      const isSatisfiedByModels = !details && !force && scopeCache.models.isFresh(USAGE_FRESH_TTL_MS);
+      if (isSatisfiedByModels) {
+        if (!unmounted) {
+          setInteractiveLoading(false);
+          setError(false);
+        }
+        return;
+      }
+
+      const fallbackCached = details ? initialModelsRef.current : initialOverviewRef.current;
+      const hasSnapshot = details
+        ? Boolean(slot.peek() ?? fallbackCached)
+        : Boolean(scopeCache.overview.peek() ?? scopeCache.models.peek() ?? fallbackCached);
+
       if (interactive && !hasSnapshot) {
         setError(false);
-        setLoading(true);
+        setInteractiveLoading(true);
       }
+
       try {
-        const next = await fetchSettingsUsage(getToken(), { details, cached: cache[key], signal: controller.signal });
-        if (!controller.signal.aborted) {
-          cache[key] = next;
-          setUsage(next);
+        await slot.load(
+          (cached) => fetchSettingsUsage(getToken(), {
+            details,
+            cached: cached ?? fallbackCached,
+            signal: controller.signal,
+          }),
+          { force, ttlMs: USAGE_FRESH_TTL_MS },
+        );
+        if (!unmounted && !controller.signal.aborted) {
           setError(false);
         }
       } catch {
         // Keep the last telemetry snapshot during transient failures; surface an error whenever
         // the active view (`overview` or `models` details) has not loaded a snapshot yet.
-        if (!controller.signal.aborted && !cache[key]) {
+        const nowHasSnapshot = details
+          ? Boolean(slot.peek() ?? fallbackCached)
+          : Boolean(scopeCache.overview.peek() ?? scopeCache.models.peek() ?? fallbackCached);
+        if (!unmounted && !controller.signal.aborted && !nowHasSnapshot) {
           setError(true);
         }
       } finally {
-        if (!controller.signal.aborted) setLoading(false);
-        refreshing = false;
+        if (!unmounted && !controller.signal.aborted && interactive) {
+          setInteractiveLoading(false);
+        }
       }
     };
-    retryRef.current = () => { void refresh(true); };
-    const onFocus = () => { void refresh(false); };
-    if (!closingDetails) void refresh(true);
-    const interval = window.setInterval(() => void refresh(false), 5000);
+
+    retryRef.current = () => { void refresh(true, true); };
+    const onFocus = () => { void refresh(false, false); };
+    if (!closingDetails) void refresh(true, false);
+    const interval = window.setInterval(() => void refresh(false, false), USAGE_FRESH_TTL_MS);
     window.addEventListener("focus", onFocus);
     return () => {
+      unmounted = true;
       retryRef.current = null;
-      controller.abort();
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        controller.abort();
+      }
       window.clearInterval(interval);
       window.removeEventListener("focus", onFocus);
     };
-  }, [cache, details, getToken, pageVisible]);
+  }, [activeInvalidation, details, getToken, pageVisible, scopeCache]);
 
   const retry = useCallback(() => {
     retryRef.current?.();
   }, []);
 
+  const loading = !hasActiveSnapshot && interactiveLoading;
   return { usage, loading, error, retry };
 }
 

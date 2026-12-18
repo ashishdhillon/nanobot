@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { m } from "motion/react";
 import { LoadingRing } from "@/components/ui/loading-ring";
 import { Check, ExternalLink, Info, PackagePlus, ShieldAlert } from "@/icons";
@@ -28,7 +28,8 @@ import {
   installMarketplaceSkill,
   searchMarketplaceSkills,
 } from "@/lib/api";
-import { notifySkillsChanged } from "@/lib/skill-events";
+import { notifySkillsChanged, SKILLS_CHANGED_EVENT } from "@/lib/skill-events";
+import { invalidateSkillDetails, skillsMarketplaceCache } from "@/lib/skills-cache";
 import type {
   MarketplaceProvider,
   MarketplaceSkillSummary,
@@ -59,18 +60,22 @@ export function SkillsMarketplace({
   const { client, getToken } = useClient();
   const { t } = useTranslation();
   const showToast = useToast();
+  const store = useMemo(() => skillsMarketplaceCache.get(client), [client]);
+  const trendingSnap = useSyncExternalStore(store.trending.subscribe, store.trending.getSnapshot);
+  const trends = useSyncExternalStore(store.subscribeTrends, store.getTrendsSnapshot);
   const searchErrorToastRef = useRef<ToastController | null>(null);
-  const hasLoadedTrendingRef = useRef(false);
-  const [results, setResults] = useState<MarketplaceSkillSummary[]>([]);
-  const [trending, setTrending] = useState<MarketplaceSkillSummary[]>([]);
-  const [trends, setTrends] = useState<Record<string, number[]>>({});
+  const searchableQuery = hasSearchableMarketplaceQuery(query);
+  const normalizedQuery = query.trim();
+  const [results, setResults] = useState<MarketplaceSkillSummary[]>(
+    () => (searchableQuery ? store.search.peek(normalizedQuery)?.skills ?? [] : []),
+  );
+  const trending = useMemo(() => trendingSnap.data?.skills ?? [], [trendingSnap.data]);
   const [loading, setLoading] = useState(false);
-  const [trendingLoading, setTrendingLoading] = useState(true);
+  const [trendingLoading, setTrendingLoading] = useState(() => !store.trending.getSnapshot().hasData);
   const [error, setError] = useState("");
   const [installError, setInstallError] = useState("");
   const [selected, setSelected] = useState<MarketplaceSkillSummary | null>(null);
   const installTrigger = useRef<HTMLElement | null>(null);
-  const searchableQuery = hasSearchableMarketplaceQuery(query);
   const selectSkill = (skill: MarketplaceSkillSummary) => {
     installTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSelected(skill);
@@ -94,52 +99,68 @@ export function SkillsMarketplace({
   );
 
   useEffect(() => {
+    const onSkillsChanged = () => {
+      store.invalidateListings();
+    };
+    window.addEventListener(SKILLS_CHANGED_EVENT, onSkillsChanged);
+    return () => window.removeEventListener(SKILLS_CHANGED_EVENT, onSkillsChanged);
+  }, [store]);
+
+  useEffect(() => {
     let cancelled = false;
-    if (!hasLoadedTrendingRef.current) setTrendingLoading(true);
-    fetchTrendingMarketplaceSkills(getToken())
-      .then((payload) => {
-        if (cancelled) return;
-        hasLoadedTrendingRef.current = true;
-        setTrending(payload.skills);
-      })
-      .catch(() => {
-        if (!cancelled && !hasLoadedTrendingRef.current) setTrending([]);
-      })
+    const cached = store.trending.peek();
+    const matchesInventory = cached?.inventory === inventory;
+    if (cached && matchesInventory && store.trending.isFresh()) {
+      setTrendingLoading(false);
+      return;
+    }
+    if (!cached) setTrendingLoading(true);
+    store.trending
+      .load(
+        async () => {
+          const payload = await fetchTrendingMarketplaceSkills(getToken());
+          return { inventory, skills: payload.skills };
+        },
+        { force: !matchesInventory },
+      )
+      .catch(() => undefined)
       .finally(() => {
         if (!cancelled) setTrendingLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [getToken, inventory, installRevision]);
+  }, [getToken, inventory, installRevision, store, trendingSnap.invalidation]);
 
   useEffect(() => {
     const skills = !searchableQuery ? trending : results;
-    const unresolved = skills.filter(
-      (skill) => skill.provider === "skills_sh" && !(skill.id in trends),
-    );
-    if (!unresolved.length) return;
+    const skillIds = skills
+      .filter((skill) => skill.provider === "skills_sh")
+      .map((skill) => skill.id);
+    if (!store.getUnresolvedTrendIds(skillIds).length) return;
 
-    let cancelled = false;
-    fetchMarketplaceSkillTrends(getToken(), unresolved.map((skill) => skill.id))
-      .then((payload) => {
-        if (!cancelled) {
-          setTrends((current) => ({
-            ...current,
-            ...Object.fromEntries(unresolved.map((skill) => [skill.id, payload.trends[skill.id] ?? []])),
-          }));
-        }
+    void store
+      .loadTrends(skillIds, async (ids) => {
+        const payload = await fetchMarketplaceSkillTrends(getToken(), ids);
+        return payload.trends;
       })
       .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [getToken, searchableQuery, results, trending, trends]);
+  }, [getToken, results, searchableQuery, store, trending]);
 
   useEffect(() => {
-    const normalized = query.trim();
-    if (!hasSearchableMarketplaceQuery(normalized)) {
+    if (!hasSearchableMarketplaceQuery(normalizedQuery)) {
       setResults([]);
+      setLoading(false);
+      setError("");
+      searchErrorToastRef.current?.dismiss();
+      searchErrorToastRef.current = null;
+      return;
+    }
+
+    const cached = store.search.peek(normalizedQuery);
+    const matchesInventory = cached?.inventory === inventory;
+    if (cached) setResults(cached.skills);
+    if (cached && matchesInventory && store.search.isFresh(normalizedQuery)) {
       setLoading(false);
       setError("");
       searchErrorToastRef.current?.dismiss();
@@ -153,14 +174,22 @@ export function SkillsMarketplace({
     searchErrorToastRef.current?.dismiss();
     searchErrorToastRef.current = null;
     const timer = window.setTimeout(() => {
-      searchMarketplaceSkills(getToken(), normalized)
-        .then((payload) => {
+      store.search
+        .load(
+          normalizedQuery,
+          async () => {
+            const payload = await searchMarketplaceSkills(getToken(), normalizedQuery);
+            return { inventory, skills: payload.skills };
+          },
+          { force: !matchesInventory },
+        )
+        .then((entry) => {
           if (cancelled) return;
-          setResults(payload.skills);
+          setResults(entry.skills);
         })
         .catch((reason: unknown) => {
           if (cancelled) return;
-          setResults([]);
+          if (!store.search.peek(normalizedQuery)) setResults([]);
           const message = reason instanceof Error
             ? reason.message
             : t("settings.skills.marketplaceSearchFailed", {
@@ -184,7 +213,7 @@ export function SkillsMarketplace({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [getToken, query, showToast, t, inventory, installRevision]);
+  }, [getToken, normalizedQuery, showToast, t, inventory, installRevision, store]);
 
   useEffect(() => () => {
     searchErrorToastRef.current?.dismiss();
@@ -203,6 +232,7 @@ export function SkillsMarketplace({
         skill.version,
       );
       notifySkillsChanged(payload);
+      invalidateSkillDetails(client);
     } catch (reason) {
       const message = reason instanceof ApiError && reason.status === 409
         ? t("settings.skills.marketplaceInstallConflict")
@@ -221,6 +251,7 @@ export function SkillsMarketplace({
         setInstallError(message);
       }
     } finally {
+      store.invalidateListings();
       setInstallRevision((revision) => revision + 1);
       onInstallingChange("");
     }

@@ -6,7 +6,9 @@ import { emitProviderToast } from "@/components/settings/models/providerToast";
 import type { ModelSettingsState } from "@/components/settings/models/useModelSettingsState";
 import { useToast } from "@/components/ui/toast";
 import { cancelProviderOAuth, completeProviderOAuth } from "@/lib/api";
+import { invalidateAutomaticModelApiCache } from "@/lib/automatic-model-api-cache";
 import type { NanobotClient } from "@/lib/nanobot-client";
+import { invalidateProviderModelCatalog } from "@/lib/provider-model-catalog";
 import type {
   ProviderOAuthCompletionResult,
   ProviderOAuthPending,
@@ -59,6 +61,8 @@ export function useProviderOAuthPolling({
           timer = window.setTimeout(() => void poll(), 1000);
           return;
         }
+        invalidateProviderModelCatalog(client, providerOAuthFlow.provider);
+        invalidateAutomaticModelApiCache(client);
         applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
         setError(null);
         closeProviderOAuthFlow(false);

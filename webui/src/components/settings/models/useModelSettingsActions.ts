@@ -31,7 +31,9 @@ import {
   updateModelConfiguration,
   updateProviderSettings,
 } from "@/lib/api";
+import { invalidateAutomaticModelApiCache } from "@/lib/automatic-model-api-cache";
 import type { NanobotClient } from "@/lib/nanobot-client";
+import { invalidateProviderModelCatalog } from "@/lib/provider-model-catalog";
 import type {
   ProviderConnectionTestRequest,
   ProviderOAuthAuthorizationRequired,
@@ -526,6 +528,8 @@ export function useModelSettingsActions({
         if (field === "profile") update.profile = providerForm.profile.trim();
       }
       const payload = await updateProviderSettings(client, update);
+      invalidateProviderModelCatalog(client, providerName);
+      invalidateAutomaticModelApiCache(client);
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
       setProviderForms((prev) => {
         const next = { ...prev };
@@ -559,6 +563,8 @@ export function useModelSettingsActions({
         extraQuery: draft.extraQuery.trim(),
         thinkingStyle: draft.thinkingStyle.trim(),
       });
+      invalidateProviderModelCatalog(client);
+      invalidateAutomaticModelApiCache(client);
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
       setError(null);
       return payload;
@@ -614,6 +620,8 @@ export function useModelSettingsActions({
       }
       popup?.close();
       closeProviderOAuthFlow(false);
+      invalidateProviderModelCatalog(client, providerName);
+      invalidateAutomaticModelApiCache(client);
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
       setError(null);
     } catch (err) {
@@ -639,6 +647,8 @@ export function useModelSettingsActions({
       );
       if (providerOAuthFlowRef.current?.flow_id !== flow.flow_id) return;
       if (isProviderOAuthPending(payload)) return;
+      invalidateProviderModelCatalog(client, flow.provider);
+      invalidateAutomaticModelApiCache(client);
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
       setError(null);
       closeProviderOAuthFlow(false);

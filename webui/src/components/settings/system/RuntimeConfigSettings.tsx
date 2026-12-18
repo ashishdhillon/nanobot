@@ -14,6 +14,8 @@ import { SandboxSettings } from "@/components/settings/system/SandboxSettings";
 import { Input } from "@/components/ui/input";
 import { RUNTIME_CONFIG_FIELDS, RUNTIME_CONFIG_GROUPS, SANDBOX_LAUNCHER_GROUP, type RuntimeConfigField, type RuntimeConfigPage } from "@/components/settings/system/runtime-config-fields";
 import { updateRuntimeConfigSettings } from "@/lib/api";
+import { invalidateProviderModelCatalog } from "@/lib/provider-model-catalog";
+import { invalidateUsageCache } from "@/lib/settings-usage-cache";
 import { invalidateToolsCatalog } from "@/lib/tools-catalog-cache";
 import type { NanobotClient } from "@/lib/nanobot-client";
 import type { RuntimeConfigValue, SettingsPayload } from "@/lib/types";
@@ -163,8 +165,15 @@ export function useRuntimeConfigSettings(
     setGroupError(group, "");
     try {
       const payload = await updateRuntimeConfigSettings(client, values);
-      if (Object.keys(values).some(path => path.startsWith("tools.cli_apps.") || path === "network.proxy")) {
+      const changedPaths = Object.keys(values);
+      if (changedPaths.some(path => path.startsWith("tools.cli_apps.") || path === "network.proxy")) {
         invalidateToolsCatalog(client);
+      }
+      if (changedPaths.includes("network.proxy")) {
+        invalidateProviderModelCatalog(client);
+      }
+      if (changedPaths.some(path => path === "agents.defaults.timezone" || path === "agents.defaults.timezone_mode")) {
+        invalidateUsageCache(client);
       }
       live.current.settings = payload;
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
@@ -273,6 +282,7 @@ export function useRuntimeConfigSettings(
     try {
       const payload = await updateRuntimeConfigSettings(client, { "network.proxy": next.trim() || null });
       invalidateToolsCatalog(client);
+      invalidateProviderModelCatalog(client);
       live.current.settings = payload;
       applyPayload(payload, { preserveAgentForm: true, preserveCapabilityForms: true });
       discard("proxy");

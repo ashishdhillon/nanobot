@@ -1,5 +1,12 @@
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { createSwrResource } from "@/lib/client-swr-cache";
+import {
+  AUTOMATIONS_TTL_MS,
+  automationsCache,
+  NANOBOT_FEATURES_TTL_MS,
+  nanobotFeaturesCache,
+} from "@/lib/settings-system-cache";
 import type { ToolsCatalog } from "@/lib/tools-catalog-cache";
 
 import type { AutomationFilter } from "@/components/settings/system/AutomationsSettings";
@@ -23,20 +30,48 @@ type NanobotFeatureInstallRequest = {
   installOnly: boolean;
 };
 
-export function useSystemSettingsState(toolsCatalog: ToolsCatalog) {
+export function useSystemSettingsState(toolsCatalog: ToolsCatalog, client?: object) {
   const { cliApps, mcpPresets, invalidation: toolsCatalogInvalidation } = useSyncExternalStore(toolsCatalog.subscribe, toolsCatalog.getSnapshot);
   const { setCliApps, setMcpPresets } = toolsCatalog;
-  const [nanobotFeatures, setNanobotFeatures] = useState<NanobotFeaturesPayload | null>(null);
-  const [confirmedAutomations, setAutomations] = useState<AutomationsPayload | null>(null);
+  const featuresResource = useMemo(
+    () => (client
+      ? nanobotFeaturesCache.get(client)
+      : createSwrResource<NanobotFeaturesPayload>({ ttlMs: NANOBOT_FEATURES_TTL_MS })),
+    [client],
+  );
+  const automationsResource = useMemo(
+    () => (client
+      ? automationsCache.get(client)
+      : createSwrResource<AutomationsPayload>({ ttlMs: AUTOMATIONS_TTL_MS })),
+    [client],
+  );
+  const featuresSnapshot = useSyncExternalStore(featuresResource.subscribe, featuresResource.getSnapshot);
+  const automationsSnapshot = useSyncExternalStore(automationsResource.subscribe, automationsResource.getSnapshot);
+  const nanobotFeatures = featuresSnapshot.data ?? null;
+  const confirmedAutomations = automationsSnapshot.data ?? null;
+  const setNanobotFeatures = useCallback(
+    (payload: NanobotFeaturesPayload | null) => {
+      if (payload) featuresResource.set(payload);
+      else featuresResource.clear();
+    },
+    [featuresResource],
+  );
+  const setAutomations = useCallback(
+    (payload: AutomationsPayload | null) => {
+      if (payload) automationsResource.set(payload);
+      else automationsResource.clear();
+    },
+    [automationsResource],
+  );
   const automationRevision = useRef(0);
   const [automationPreview, setAutomationPreview] = useState<{ id: string; apply: (job: SessionAutomationJob) => SessionAutomationJob | null } | null>(null);
   const automations = useMemo(() => !confirmedAutomations || !automationPreview ? confirmedAutomations : {
     jobs: confirmedAutomations.jobs.flatMap(job => job.id !== automationPreview.id ? job : automationPreview.apply(job) ?? []),
   }, [confirmedAutomations, automationPreview]);
-  const [cliAppsLoading, setCliAppsLoading] = useState(true);
-  const [nanobotFeaturesLoading, setNanobotFeaturesLoading] = useState(true);
-  const [mcpPresetsLoading, setMcpPresetsLoading] = useState(true);
-  const [automationsLoading, setAutomationsLoading] = useState(true);
+  const [cliAppsLoading, setCliAppsLoading] = useState(() => !toolsCatalog.getSnapshot().cliApps);
+  const [nanobotFeaturesLoading, setNanobotFeaturesLoading] = useState(() => !featuresResource.getSnapshot().hasData);
+  const [mcpPresetsLoading, setMcpPresetsLoading] = useState(() => !toolsCatalog.getSnapshot().mcpPresets);
+  const [automationsLoading, setAutomationsLoading] = useState(() => !automationsResource.getSnapshot().hasData);
   const [cliAppsActions, setCliAppsActions] = useState<string[]>([]);
   const cliAppsActionsRef = useRef<string[]>([]);
   const cliAppsAction = cliAppsActions.length ? cliAppsActions.join("\n") : null;
@@ -116,6 +151,10 @@ export function useSystemSettingsState(toolsCatalog: ToolsCatalog) {
   return {
     toolsCatalog,
     toolsCatalogInvalidation,
+    featuresResource,
+    featuresInvalidation: featuresSnapshot.invalidation,
+    automationsResource,
+    automationsInvalidation: automationsSnapshot.invalidation,
     appsQuery,
     automationAction,
     automationPendingEdit,

@@ -35,6 +35,7 @@ export function ReasoningEffortPicker({ token, provider, model, savedValues, val
     revision: provider ?? NO_PROVIDER,
     token,
     provider: provider?.name ?? "",
+    providerRow: provider,
     enabled: open && !!model && !!provider?.configured && provider.model_catalog !== "unsupported",
   });
   const values = [DEFAULT_VALUE, ...reasoningEffortValues(payload, model, savedValues)];

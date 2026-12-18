@@ -232,6 +232,7 @@ export function ModelIdPicker({
     revision: providerRow ?? settings,
     token,
     provider: effectiveProvider,
+    providerRow,
     enabled: open && shouldFetchModels,
   });
   const providerModels: ProviderModelsPayload["models"] = useMemo(

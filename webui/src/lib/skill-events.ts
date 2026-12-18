@@ -3,9 +3,15 @@ import type { SkillsPayload } from "@/lib/types";
 export const SKILLS_CHANGED_EVENT = "nanobot:skills-changed";
 export const SKILLS_REFRESH_EVENT = "nanobot:skills-refresh";
 
-export function requestSkillsRefresh(): void {
+export interface SkillsRefreshEventDetail {
+  passive?: boolean;
+}
+
+export function requestSkillsRefresh(options: SkillsRefreshEventDetail = {}): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new Event(SKILLS_REFRESH_EVENT));
+  window.dispatchEvent(new CustomEvent<SkillsRefreshEventDetail>(SKILLS_REFRESH_EVENT, {
+    detail: options,
+  }));
 }
 
 export function isSkillsPayload(value: unknown): value is SkillsPayload {

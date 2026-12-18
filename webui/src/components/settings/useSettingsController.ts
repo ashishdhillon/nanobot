@@ -30,7 +30,7 @@ import { useSystemSettingsState } from "@/components/settings/system/useSystemSe
 import { getToolsCatalog } from "@/lib/tools-catalog-cache";
 import { usePageVisibility } from "@/hooks/usePageVisibility";
 import { useEditCompletion } from "@/components/settings/shared/useEditCompletion";
-import { cancelProviderOAuth, fetchSettings } from "@/lib/api";
+import { cancelProviderOAuth, invalidateSettingsCache, loadCachedSettings, seedSettingsCache } from "@/lib/api";
 import {
   LOCAL_PREFS_CHANGED_EVENT,
   readLocalPreferences,
@@ -111,7 +111,7 @@ export function useSettingsController({
   } = capabilityState;
   const draftsRef = useRef({ form, imageGenerationForm, networkSafetyForm, transcriptionForm, webSearchForm });
   draftsRef.current = { form, imageGenerationForm, networkSafetyForm, transcriptionForm, webSearchForm };
-  const systemState = useSystemSettingsState(getToolsCatalog(client, token));
+  const systemState = useSystemSettingsState(getToolsCatalog(client, getToken), client);
   const featureCatalog = systemState.nanobotFeatures?.features ?? [];
 
   useEffect(() => {
@@ -144,6 +144,7 @@ export function useSettingsController({
         earlyCatalogRestart.current = null;
       }
       latestSettings.current = payload;
+      seedSettingsCache(client, payload);
       setSettings(payload);
       if (!options.preserveAgentForm) {
         const nextForm = agentDraftFromPayload(payload);
@@ -160,7 +161,7 @@ export function useSettingsController({
       }
       onSettingsChange?.(payload);
     },
-    [onSettingsChange],
+    [client, onSettingsChange],
   );
 
   // Catalog reads can omit restart metadata. Only a complete snapshot can replace it.
@@ -178,9 +179,10 @@ export function useSettingsController({
       sameList(current.restart_required_reasons, restart_required_reasons)) return;
     const next = { ...current, ...state };
     latestSettings.current = next;
+    seedSettingsCache(client, next);
     setSettings(next);
     onSettingsChange?.(next);
-  }, [onSettingsChange]);
+  }, [client, onSettingsChange]);
 
   const runtimeConfigState = useRuntimeConfigSettings(settings, client, applyPayload);
 
@@ -244,10 +246,15 @@ export function useSettingsController({
     const requestInitialSettings = latestInitialSettingsRef.current;
     const requestDrafts = draftsRef.current;
     if (showLoading) setLoading(true);
-    fetchSettings(getToken(), "", client)
+    loadCachedSettings(client, getToken, { force: loadAttempt > 0 })
       .then((payload) => {
         if (!cancelled && latestSettings.current === requestSettings && latestInitialSettingsRef.current === requestInitialSettings) {
-          applyRefreshedSettings(payload, requestDrafts);
+          if (payload !== latestSettings.current) {
+            applyRefreshedSettings(payload, requestDrafts);
+          } else {
+            setLoadError(null);
+            setError(null);
+          }
         }
       })
       .catch((err) => {
@@ -265,6 +272,7 @@ export function useSettingsController({
 
   const { refreshAutomations } = useSystemSettingsEffects({
     state: systemState,
+    client,
     activeSection,
     getToken,
     pageVisible,
@@ -335,7 +343,8 @@ export function useSettingsController({
       const requestDrafts = draftsRef.current;
       try {
         const nextToken = await onNativeEngineRestart();
-        const payload = await fetchSettings(nextToken, "", client);
+        invalidateSettingsCache(client);
+        const payload = await loadCachedSettings(client, () => nextToken, { force: true });
         applyRefreshedSettings(payload, requestDrafts);
       } catch (err) {
         setError((err as Error).message);

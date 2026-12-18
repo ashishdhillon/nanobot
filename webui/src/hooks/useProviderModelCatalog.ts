@@ -1,24 +1,64 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
-import { getProviderModelCatalog, isCatalogAvailable } from "@/lib/provider-model-catalog";
+import {
+  getClientProviderModelCatalog,
+  getProviderModelCatalog,
+  getProviderModelCatalogGeneration,
+  isCatalogAvailable,
+  providerModelCatalogSignature,
+  subscribeProviderModelCatalogInvalidation,
+} from "@/lib/provider-model-catalog";
+import type { SettingsPayload } from "@/lib/types";
+import { useOptionalClient } from "@/providers/ClientProvider";
 
-export function useProviderModelCatalog({ revision, token, provider, enabled }: {
+const noopSubscribe = () => () => {};
+const zeroGeneration = () => 0;
+
+export function useProviderModelCatalog({ revision, token, provider, providerRow, enabled }: {
   revision: object;
   token: string;
   provider: string;
+  providerRow?: SettingsPayload["providers"][number] | null;
   enabled: boolean;
 }) {
-  const catalog = useMemo(
-    () => getProviderModelCatalog(revision, token, provider),
-    [revision, token, provider],
+  const clientCtx = useOptionalClient();
+  const client = clientCtx?.client ?? null;
+  const getToken = clientCtx?.getToken;
+  const useClientCache = Boolean(client && providerRow !== undefined && providerRow !== null);
+  const signature = useMemo(
+    () => (useClientCache ? providerModelCatalogSignature(providerRow ?? undefined) : ""),
+    [providerRow, useClientCache],
   );
+  const subscribeInvalidation = useCallback(
+    (listener: () => void) => (
+      client && useClientCache
+        ? subscribeProviderModelCatalogInvalidation(client, listener)
+        : noopSubscribe()
+    ),
+    [client, useClientCache],
+  );
+  const getGeneration = useCallback(
+    () => (client && useClientCache ? getProviderModelCatalogGeneration(client, provider) : zeroGeneration()),
+    [client, provider, useClientCache],
+  );
+  const invalidationGeneration = useSyncExternalStore(
+    subscribeInvalidation,
+    getGeneration,
+    getGeneration,
+  );
+
+  const catalog = useMemo(() => {
+    if (client && useClientCache) {
+      return getClientProviderModelCatalog(client, getToken ?? token, provider, signature);
+    }
+    return getProviderModelCatalog(revision, token, provider);
+  }, [client, getToken, invalidationGeneration, provider, revision, signature, token, useClientCache]);
+
   const snapshot = useSyncExternalStore(catalog.subscribe, catalog.getSnapshot, catalog.getSnapshot);
 
   useEffect(() => {
-    // The gateway owns freshness TTLs. Each opening revalidates there without
-    // hiding the current list, and closing does not discard a pending result.
     if (enabled) void catalog.load();
-  }, [catalog, enabled]);
+  }, [catalog, enabled, invalidationGeneration]);
 
   const needsSignIn = snapshot.payload?.error_kind === "auth_required";
   const available = isCatalogAvailable(snapshot.payload);

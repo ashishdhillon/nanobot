@@ -145,7 +145,9 @@ export function createSwrResource<T>(options: SwrResourceOptions = {}): SwrResou
   };
 
   const isFresh = (ttlMs = defaultTtlMs): boolean =>
-    snapshot.hasData && (ttlMs === Infinity || Date.now() - snapshot.updatedAt < ttlMs);
+    snapshot.hasData
+    && Number.isFinite(snapshot.updatedAt)
+    && (ttlMs === Infinity || Date.now() - snapshot.updatedAt < ttlMs);
 
   const set = (data: T): void => {
     revision += 1;
@@ -360,7 +362,7 @@ export function createKeyedSwrCache<T>(options: KeyedSwrCacheOptions = {}): Keye
 
   const isFresh = (key: string, ttlMs = defaultTtlMs): boolean => {
     const entry = entries.get(key);
-    if (!entry || !entry.snapshot.hasData) return false;
+    if (!entry || !entry.snapshot.hasData || !Number.isFinite(entry.snapshot.updatedAt)) return false;
     return ttlMs === Infinity || Date.now() - entry.snapshot.updatedAt < ttlMs;
   };
 

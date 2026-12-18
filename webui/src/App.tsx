@@ -166,6 +166,7 @@ export default function App() {
       key={state.generation}
       client={state.client}
       token={state.token}
+      authScope={state.generation}
       modelName={state.modelName}
       ingressLimits={state.ingressLimits}
       webuiCapabilities={state.webuiCapabilities}

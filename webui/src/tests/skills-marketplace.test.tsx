@@ -15,7 +15,9 @@ import {
 } from "@/lib/api";
 import type { NanobotClient } from "@/lib/nanobot-client";
 import type { MarketplaceSkillSummary } from "@/lib/types";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { requestSkillsRefresh, SKILLS_CHANGED_EVENT } from "@/lib/skill-events";
+import { SKILLS_PASSIVE_REFRESH_TTL_MS } from "@/lib/skills-cache";
 import { ClientProvider } from "@/providers/ClientProvider";
 import { useSkills } from "@/hooks/useSkills";
 
@@ -31,7 +33,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
-const client = {} as NanobotClient;
+let client = {} as NanobotClient;
 
 function MarketplaceTestView(props: Omit<ComponentProps<typeof SkillsMarketplace>, "query" | "provider">) {
   const [query, setQuery] = useState("");
@@ -119,33 +121,49 @@ describe("useSkills", () => {
       vi.mocked(fetchSkills).mockReset().mockResolvedValueOnce({ skills: [] })
         .mockResolvedValue({ skills: [installed] });
       const getToken = () => "tok";
-      function Composer() {
-        const { skills } = useSkills(getToken);
-        return <ThreadComposer onSend={vi.fn()} skills={skills} />;
+      let now = 100_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      try {
+        function Composer() {
+          const { skills } = useSkills(getToken);
+          return <ThreadComposer onSend={vi.fn()} skills={skills} />;
+        }
+        render(<Composer />);
+        await act(async () => {});
+        expect(fetchSkills).toHaveBeenCalledTimes(1);
+
+        const input = screen.getByLabelText("Message input");
+        fireEvent.change(input, { target: { value: "/", selectionStart: 1 } });
+        fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+        expect(fetchSkills).toHaveBeenCalledTimes(1);
+
+        // Opening $ within the passive freshness TTL does not re-fetch redundantly.
+        fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
+        await act(async () => {});
+        expect(fetchSkills).toHaveBeenCalledTimes(1);
+        fireEvent.change(input, { target: { value: "", selectionStart: 0 } });
+
+        // Once the passive TTL elapses, opening $ discovers newly installed skills.
+        now += SKILLS_PASSIVE_REFRESH_TTL_MS + 1;
+        fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
+        expect(await screen.findByRole("option", { name: /simple-pr-review/ })).toBeInTheDocument();
+        expect(fetchSkills).toHaveBeenCalledTimes(2);
+
+        fireEvent.change(input, { target: { value: "$simple", selectionStart: 7 } });
+        await act(async () => {});
+        expect(fetchSkills).toHaveBeenCalledTimes(2);
+        fireEvent.keyDown(input, { key: "Tab" });
+        expect(input).toHaveValue("$simple-pr-review ");
+
+        vi.mocked(fetchSkills).mockResolvedValue({ skills: [] });
+        now += SKILLS_PASSIVE_REFRESH_TTL_MS + 1;
+        fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
+        await act(async () => {});
+        expect(fetchSkills).toHaveBeenCalledTimes(3);
+        expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+      } finally {
+        nowSpy.mockRestore();
       }
-      render(<Composer />);
-      await act(async () => {});
-      expect(fetchSkills).toHaveBeenCalledTimes(1);
-
-      const input = screen.getByLabelText("Message input");
-      fireEvent.change(input, { target: { value: "/", selectionStart: 1 } });
-      fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
-      expect(fetchSkills).toHaveBeenCalledTimes(1);
-      fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
-      expect(await screen.findByRole("option", { name: /simple-pr-review/ })).toBeInTheDocument();
-      expect(fetchSkills).toHaveBeenCalledTimes(2);
-
-      fireEvent.change(input, { target: { value: "$simple", selectionStart: 7 } });
-      await act(async () => {});
-      expect(fetchSkills).toHaveBeenCalledTimes(2);
-      fireEvent.keyDown(input, { key: "Tab" });
-      expect(input).toHaveValue("$simple-pr-review ");
-
-      vi.mocked(fetchSkills).mockResolvedValue({ skills: [] });
-      fireEvent.change(input, { target: { value: "$", selectionStart: 1 } });
-      await act(async () => {});
-      expect(fetchSkills).toHaveBeenCalledTimes(3);
-      expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     }
   });
 
@@ -276,6 +294,7 @@ describe("useSkills", () => {
 
 describe("SkillsMarketplace", () => {
   function resetMarketplaceMocks() {
+    client = {} as NanobotClient;
     vi.mocked(fetchMarketplaceSkillTrends).mockReset().mockResolvedValue({ trends: {} });
     vi.mocked(installMarketplaceSkill).mockReset();
     vi.mocked(fetchTrendingMarketplaceSkills).mockReset().mockResolvedValue({
@@ -584,6 +603,77 @@ describe("SkillsMarketplace", () => {
     } finally {
       if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
       else Reflect.deleteProperty(navigator, "clipboard");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("retains trending skills, sparklines, and skill details across revisits without skeleton flicker", async () => {
+    const trendingSkill = originSkill("vercel-labs/agent-browser", "available");
+    vi.mocked(fetchTrendingMarketplaceSkills).mockResolvedValue({
+      period: "mixed", provider: "all", install_supported: true, skills: [trendingSkill],
+    });
+    vi.mocked(fetchMarketplaceSkillTrends).mockResolvedValue({
+      trends: { [trendingSkill.id]: [10, 20, 35, 50] },
+    });
+
+    const first = render(marketplace("tok"));
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Install agent-browser" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "8-week install trend" })).toBeInTheDocument();
+    expect(fetchTrendingMarketplaceSkills).toHaveBeenCalledTimes(1);
+    expect(fetchMarketplaceSkillTrends).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // Revisiting Discover renders cached trending & sparklines immediately with zero skeleton and zero fetches.
+    const second = render(marketplace("tok"));
+    expect(screen.queryByRole("status", { name: "Loading skills" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Install agent-browser" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "8-week install trend" })).toBeInTheDocument();
+    await act(async () => {});
+    expect(fetchTrendingMarketplaceSkills).toHaveBeenCalledTimes(1);
+    expect(fetchMarketplaceSkillTrends).toHaveBeenCalledTimes(1);
+
+    // Gateway reconnect invalidates listings while keeping rows mounted during revalidation.
+    await act(async () => { invalidateClientCaches(client); });
+    await act(async () => {});
+    expect(fetchTrendingMarketplaceSkills).toHaveBeenCalledTimes(2);
+    second.unmount();
+
+    // SkillDetailSheet caches loaded details across close/reopen without skeleton flicker, while Check again bypasses TTL.
+    const localSkill = {
+      name: "gh-helper", description: "GitHub helper", source: "workspace", available: false, enabled: true,
+    };
+    const detailPayload = {
+      ...localSkill, raw_markdown: "Use gh CLI.",
+      requirements: { bins: ["gh"], env: [], missing_bins: ["gh"], missing_env: [] },
+      install_options: [{ id: "brew", label: "Homebrew", command: "brew install gh" }],
+    };
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => detailPayload }) as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const sheetClient = {} as NanobotClient;
+      render(
+        <ClientProvider client={sheetClient} token="tok">
+          <SkillsCatalogSettings skills={[localSkill]} />
+        </ClientProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Open details for gh-helper" }));
+      await act(async () => {});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Skill instructions")).toBeInTheDocument();
+
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+      fireEvent.click(screen.getByRole("button", { name: "Open details for gh-helper" }));
+      expect(screen.queryByRole("status", { name: "Loading skill details..." })).not.toBeInTheDocument();
+      expect(screen.getByText("Skill instructions")).toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "Disable gh-helper" })).toBeEnabled();
+      await act(async () => {});
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+      await act(async () => {});
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
       vi.unstubAllGlobals();
     }
   });

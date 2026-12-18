@@ -82,7 +82,7 @@ export function useSessionModelOptions({ sessionKey, preset, settings, open, dis
   const canLoadCatalog = enabled && !!capability && !!model && !!provider?.configured
     && (allowsEffortOverride || Boolean(speed)) && provider.model_catalog !== "unsupported";
   const { payload, loading, failed, retry } = useProviderModelCatalog({
-    revision: provider ?? NO_PROVIDER, token, provider: provider?.name ?? "",
+    revision: provider ?? NO_PROVIDER, token, provider: provider?.name ?? "", providerRow: provider,
     enabled: canLoadCatalog && open,
   });
   const retryRef = useRef(retry);

@@ -26,6 +26,7 @@ import {
 } from "@/lib/api";
 import { notifyCliAppsChanged } from "@/lib/cli-app-events";
 import type { NanobotClient } from "@/lib/nanobot-client";
+import { evictAutomationJobCaches, invalidateAutomationChatsCache } from "@/lib/settings-system-cache";
 import type {
   AutomationUpdatePayload,
   AutomationChatUpdate,
@@ -248,6 +249,9 @@ export function createSystemSettingsActions({
       const payload = await runAutomationAction(client, action, job.id);
       state.automationRevision.current++;
       setAutomations(payload);
+      if (action === "delete") {
+        evictAutomationJobCaches(client, job.id);
+      }
       if (action === "run") {
         window.setTimeout(() => void refreshAutomations(false), 1200);
         window.setTimeout(() => void refreshAutomations(false), 4000);
@@ -290,6 +294,7 @@ export function createSystemSettingsActions({
     const payload = await changeAutomationChat(client, job.id, values);
     state.automationRevision.current++;
     setAutomations(payload);
+    invalidateAutomationChatsCache(client, job.id);
   };
 
   const retireMcpProxyDrafts = (names: string[]) => {

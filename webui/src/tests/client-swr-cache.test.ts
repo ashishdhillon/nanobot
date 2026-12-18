@@ -28,7 +28,7 @@ describe("client-swr-cache", () => {
   it("deduplicates in-flight loads, enforces TTL, and passes cached value for conditional ETag reads", async () => {
     const resource = createSwrResource<{ value: number; etag: string }>({ ttlMs: 5_000 });
     const first = deferred<{ value: number; etag: string }>();
-    const fetcher = vi.fn((_cached: { value: number; etag: string } | undefined) => first.promise);
+    const fetcher = vi.fn(() => first.promise);
 
     const p1 = resource.load(fetcher);
     const p2 = resource.load(fetcher);
@@ -84,6 +84,18 @@ describe("client-swr-cache", () => {
     expect(resource.peek()).toBe("initial");
     expect(resource.isFresh()).toBe(false);
     expect(resource.getSnapshot().invalidation).toBe(1);
+
+    const infiniteSingle = createSwrResource<string>({ ttlMs: Infinity });
+    infiniteSingle.set("immutable");
+    expect(infiniteSingle.isFresh()).toBe(true);
+    infiniteSingle.invalidate();
+    expect(infiniteSingle.isFresh()).toBe(false);
+
+    const infiniteKeyed = createKeyedSwrCache<string>({ ttlMs: Infinity });
+    infiniteKeyed.set("k", "immutable");
+    expect(infiniteKeyed.isFresh("k")).toBe(true);
+    infiniteKeyed.invalidate("k");
+    expect(infiniteKeyed.isFresh("k")).toBe(false);
 
     await expect(resource.load(() => Promise.reject(new DOMException("Aborted", "AbortError")))).rejects.toThrow("Aborted");
     expect(resource.getSnapshot().error).toBeNull();

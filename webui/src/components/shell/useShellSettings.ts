@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { type ShellView } from "@/shell-route";
 import type { SettingsPayload } from "@/lib/types";
-import { fetchSettings } from "@/lib/endpoints/settings";
+import {
+  getCachedSettings,
+  loadCachedSettings,
+  subscribeSettingsCache,
+} from "@/lib/endpoints/settings";
 import type { NanobotClient } from "@/lib/nanobot-client";
 
 interface ShellSettingsOptions {
@@ -19,6 +23,15 @@ export function useShellSettings({ client, getToken, view }: ShellSettingsOption
   const settingsRefreshGenerationRef = useRef(0);
 
   useEffect(() => {
+    return subscribeSettingsCache(client, () => {
+      const latest = getCachedSettings(client);
+      if (latest && latest !== settingsSnapshotRef.current) {
+        setSettingsSnapshot(latest);
+      }
+    });
+  }, [client]);
+
+  useEffect(() => {
     if (settingsOwnsSnapshot || settingsSnapshotRef.current !== null) {
       setSettingsLoading(false);
       return;
@@ -26,7 +39,7 @@ export function useShellSettings({ client, getToken, view }: ShellSettingsOption
     let cancelled = false;
     const requestGeneration = settingsRefreshGenerationRef.current;
     setSettingsLoading(true);
-    fetchSettings(getToken(), "", client)
+    loadCachedSettings(client, getToken)
       .then((payload) => {
         if (!cancelled && requestGeneration === settingsRefreshGenerationRef.current) {
           setSettingsSnapshot(payload);

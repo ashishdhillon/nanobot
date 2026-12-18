@@ -352,7 +352,7 @@ export function ModelsSettings({
     : undefined;
   const shownSpeed = form.codexFastMode ?? (speedTier === "ultrafast" ? speedTier : speedTier === "priority");
   const { payload: speedCatalog } = useProviderModelCatalog({
-    revision: speedProvider ?? settings, token, provider: speedProvider?.name ?? "", enabled: false,
+    revision: speedProvider ?? settings, token, provider: speedProvider?.name ?? "", providerRow: speedProvider, enabled: false,
   });
   const supportsUltrafast = (model: string) => codexUltrafastSupported(speedCatalog, model,
     speedProvider?.codex_ultrafast_models?.includes(codexModelKey(model))
