@@ -22,9 +22,28 @@ export async function fetchSessionAutomationCounts(token: string, signal: AbortS
 }
 
 export const AUTOMATION_BINDINGS_CHANGED = "nanobot:automation-bindings-changed";
+export const AUTOMATIONS_CHANGED = "nanobot:automations-changed";
 
-export function notifyAutomationBindingsChanged() {
-  window.dispatchEvent(new Event(AUTOMATION_BINDINGS_CHANGED));
+export interface AutomationChangeEventDetail {
+  excludeSessionKey?: string;
+}
+
+export function notifyAutomationBindingsChanged(detail?: AutomationChangeEventDetail) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<AutomationChangeEventDetail | undefined>(
+      AUTOMATION_BINDINGS_CHANGED,
+      { detail },
+    ));
+  }
+}
+
+function notifyAutomationsChanged(detail?: AutomationChangeEventDetail) {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent<AutomationChangeEventDetail | undefined>(
+      AUTOMATIONS_CHANGED,
+      { detail },
+    ));
+  }
 }
 
 export async function fetchAutomationChats(token: string, id: string, signal?: AbortSignal): Promise<AutomationChatsPayload> {
@@ -52,9 +71,11 @@ export async function runAutomationAction(
   transport: WebUIMutationTransport,
   action: "enable" | "disable" | "delete" | "run",
   id: string,
+  options?: AutomationChangeEventDetail,
 ): Promise<AutomationsPayload> {
   const result = await mutation<AutomationsPayload>(transport, `automation.${action}`, { id });
-  if (action === "delete") notifyAutomationBindingsChanged();
+  if (action === "delete") notifyAutomationBindingsChanged(options);
+  notifyAutomationsChanged(options);
   return result;
 }
 
@@ -62,6 +83,9 @@ export async function updateAutomation(
   transport: WebUIMutationTransport,
   id: string,
   values: AutomationUpdatePayload,
+  options?: AutomationChangeEventDetail,
 ): Promise<AutomationsPayload> {
-  return mutation<AutomationsPayload>(transport, "automation.update", { id, values });
+  const result = await mutation<AutomationsPayload>(transport, "automation.update", { id, values });
+  notifyAutomationsChanged(options);
+  return result;
 }

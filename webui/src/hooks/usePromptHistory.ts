@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { useClient } from "@/providers/ClientProvider";
-import { fetchPromptIndex, fetchWebuiThread, type SearchMessageTarget } from "@/lib/api";
+import { fetchPromptIndex, fetchWebuiThread, SESSION_DELETED, type SearchMessageTarget } from "@/lib/api";
+import {
+  createClientScopedRegistry,
+  createKeyedSwrCache,
+  type KeyedSwrCache,
+} from "@/lib/client-swr-cache";
 import { projectThreadEvents } from "@/lib/thread-event-projection";
 import { historyContentSnapshot, projectWebuiThreadMessages, sameHistoryContent } from "@/lib/thread-display-projection";
 import { joinThreadFragments } from "@/lib/thread-page-fragments";
@@ -14,6 +19,33 @@ import {
   type PromptAnchorCache,
   userPromptAnchors,
 } from "@/components/thread/promptNavigation";
+
+const PROMPT_INDEX_MAX_SESSIONS = 32;
+
+interface CachedPromptIndex {
+  snapshot: PromptIndex;
+  prompts: Omit<PromptAnchor, "index" | "label">[];
+  generation: string | null;
+}
+
+interface PromptIndexStore {
+  cache: KeyedSwrCache<CachedPromptIndex>;
+  controllers: Map<string, AbortController>;
+}
+
+const promptIndexRegistry = createClientScopedRegistry<PromptIndexStore>(
+  () => ({
+    cache: createKeyedSwrCache<CachedPromptIndex>({
+      ttlMs: 0,
+      maxEntries: PROMPT_INDEX_MAX_SESSIONS,
+    }),
+    controllers: new Map(),
+  }),
+  { onInvalidate: (store) => store.cache.invalidate() },
+);
+
+const EMPTY_CACHE_SNAPSHOT = createKeyedSwrCache<CachedPromptIndex>().getSnapshot("");
+const NOOP_SUBSCRIBE = () => () => {};
 
 interface HistoryPage {
   messages: UIMessage[];
@@ -130,8 +162,24 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   const { t, i18n } = useTranslation();
   const { client, getToken, webuiCapabilities } = useClient();
   const enabled = !!key && webuiCapabilities.includes("webui.prompt-navigation.v1");
-  const [index, setIndex] = useState<{ key: string; prompts: Omit<PromptAnchor, "index" | "label">[] } | null>(null);
-  const indexSnapshot = useRef<PromptIndex>();
+  const normalizedGeneration = generation ?? null;
+  const promptStore = promptIndexRegistry.get(client);
+  const subscribePromptIndex = useCallback(
+    (listener: () => void) => (key ? promptStore.cache.subscribe(key, listener) : NOOP_SUBSCRIBE()),
+    [key, promptStore],
+  );
+  const getPromptIndexSnapshot = useCallback(
+    () => (key ? promptStore.cache.getSnapshot(key) : EMPTY_CACHE_SNAPSHOT),
+    [key, promptStore],
+  );
+  const promptIndexSnapshot = useSyncExternalStore(
+    subscribePromptIndex,
+    getPromptIndexSnapshot,
+    getPromptIndexSnapshot,
+  );
+  const cachedIndex = promptIndexSnapshot.data && promptIndexSnapshot.data.generation === normalizedGeneration
+    ? promptIndexSnapshot.data
+    : null;
   const [pages, setPages] = useState<HistoryPage[]>([]);
   const pagesRef = useRef(pages);
   const publishPages = useCallback((next: HistoryPage[]) => {
@@ -143,7 +191,6 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   const [operation, setOperation] = useState<PromptHistoryNavigation["operation"]>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<HistoryErrorState>(null);
-  const [indexError, setIndexError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   const request = useRef<AbortController | null>(null);
   const sequence = useRef(0);
@@ -151,6 +198,14 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   const activeSearch = useRef<{ target: SearchMessageTarget; open: () => void } | null>(null);
   const scope = useRef({ key, client, generation });
   const currentScope = scope.current.key === key && scope.current.client === client && scope.current.generation === generation;
+  const lastFetchRef = useRef<{
+    client: object;
+    key: string | null;
+    version: number;
+    refresh: number;
+    generation: string | null;
+    invalidation: number;
+  } | null>(null);
 
   const cancel = useCallback(() => {
     activeSearch.current = null;
@@ -168,6 +223,31 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   }, [cancel, publishPages]);
 
   useEffect(() => {
+    const onSessionDeleted = (event: Event) => {
+      const deletedKey = (event as CustomEvent<{ key?: string }>).detail?.key;
+      if (typeof deletedKey === "string" && deletedKey) {
+        promptStore.controllers.get(deletedKey)?.abort();
+        promptStore.controllers.delete(deletedKey);
+        promptStore.cache.delete(deletedKey);
+      }
+    };
+    globalThis.addEventListener?.(SESSION_DELETED, onSessionDeleted);
+    const unsubSessionUpdate = typeof client.onSessionUpdate === "function"
+      ? client.onSessionUpdate((chatId, updateScope) => {
+          if (updateScope !== "history_invalidated") return;
+          const targetKey = `websocket:${chatId}`;
+          promptStore.controllers.get(targetKey)?.abort();
+          promptStore.controllers.delete(targetKey);
+          promptStore.cache.delete(targetKey);
+        })
+      : undefined;
+    return () => {
+      globalThis.removeEventListener?.(SESSION_DELETED, onSessionDeleted);
+      unsubSessionUpdate?.();
+    };
+  }, [client, promptStore]);
+
+  useEffect(() => {
     const previous = scope.current;
     const recheck = previous.key === key && previous.client === client && previous.generation !== generation
       ? activeSearch.current : null;
@@ -181,37 +261,80 @@ export function usePromptHistory(key: string | null, version: number, messages: 
         setError({ key: "changed" });
       }
     }
-    setIndex(null);
-    indexSnapshot.current = undefined;
-    setIndexError(null);
     return () => request.current?.abort();
   }, [key, client, enabled, latest, generation]);
 
   useEffect(() => {
     if (!enabled || !key) return;
-    const controller = new AbortController();
-    void fetchPromptIndex(getToken(), key, controller.signal, indexSnapshot.current).then((snapshot) => {
-      if (controller.signal.aborted) return;
-      if (snapshot === indexSnapshot.current) { setIndexError(null); return; }
-      indexSnapshot.current = snapshot;
-      setIndex({ key, prompts: snapshot.prompts.filter((item) => !isSystemCommandTurnId(item.turnId)) });
-      setIndexError(null);
-    }).catch((cause: unknown) => {
-      if (controller.signal.aborted) return;
-      setIndexError(cause instanceof Error ? cause.message : String(cause));
+    const previous = lastFetchRef.current;
+    const sameScope = previous !== null && previous.client === client && previous.key === key;
+    const generationChanged = sameScope && previous.generation !== normalizedGeneration;
+    const bypassInFlight = sameScope && (
+      previous.version !== version
+      || previous.refresh !== refresh
+      || generationChanged
+      || previous.invalidation !== promptIndexSnapshot.invalidation
+    );
+    lastFetchRef.current = {
+      client,
+      key,
+      version,
+      refresh,
+      generation: normalizedGeneration,
+      invalidation: promptIndexSnapshot.invalidation,
+    };
+
+    const existingCached = promptStore.cache.peek(key);
+    const generationMismatch = existingCached !== undefined && existingCached.generation !== normalizedGeneration;
+    const shouldBypass = bypassInFlight || generationMismatch;
+    if (shouldBypass) {
+      promptStore.controllers.get(key)?.abort();
+      promptStore.controllers.delete(key);
+      if (generationMismatch) {
+        promptStore.cache.delete(key);
+      }
+    }
+
+    void promptStore.cache.load(
+      key,
+      async (cached) => {
+        const controller = new AbortController();
+        promptStore.controllers.set(key, controller);
+        const reusable = cached && cached.generation === normalizedGeneration ? cached : undefined;
+        try {
+          const snapshot = await fetchPromptIndex(getToken(), key, controller.signal, reusable?.snapshot);
+          if (controller.signal.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
+          if (reusable && snapshot === reusable.snapshot) {
+            return reusable;
+          }
+          return {
+            snapshot,
+            prompts: snapshot.prompts.filter((item) => !isSystemCommandTurnId(item.turnId)),
+            generation: normalizedGeneration,
+          };
+        } finally {
+          if (promptStore.controllers.get(key) === controller) {
+            promptStore.controllers.delete(key);
+          }
+        }
+      },
+      { force: true, bypassInFlight: shouldBypass },
+    ).catch(() => {
+      // Handled via promptIndexSnapshot.error / retained cached index.
     });
-    return () => controller.abort();
-  }, [client, enabled, getToken, key, version, refresh, generation]);
+  }, [client, enabled, getToken, key, normalizedGeneration, promptIndexSnapshot.invalidation, promptStore, refresh, version]);
 
   const indexedPrompts = useMemo<PromptAnchor[]>(() => {
-    if (!index) return [];
-    return index.prompts.map((item, position) => ({
+    if (!cachedIndex) return [];
+    return cachedIndex.prompts.map((item, position) => ({
       ...item,
       index: position,
       label: item.preview.replace(/\s+/g, " ").trim().slice(0, 80)
         || t("thread.promptNavigator.promptFallback", { index: position + 1 }),
     }));
-  }, [index, t]);
+  }, [cachedIndex, t]);
 
   const indexed = useMemo(() => {
     const ids = new Set<string>();
@@ -229,7 +352,7 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   const locale = i18n.resolvedLanguage || i18n.language;
   const prompts = useMemo(() => {
     if (!enabled) return cachedUserPromptAnchors(disabledCache, messages, locale);
-    if (!currentScope || index?.key !== key) return [];
+    if (!cachedIndex) return [];
     // Live rows can still have optimistic render ids after admission. Match the
     // host's unambiguous original transport id and content, not text alone.
     const users = messages.filter((message) => {
@@ -256,7 +379,7 @@ export function usePromptHistory(key: string | null, version: number, messages: 
     const merged = [...indexedPrompts, ...local].map((prompt, position) => ({ ...prompt, index: position }));
     localCache.current = { index: indexedPrompts, locale, users, responses, prompts: merged };
     return merged;
-  }, [currentScope, enabled, index?.key, indexed, indexedPrompts, key, locale, messages]);
+  }, [cachedIndex, enabled, indexed, indexedPrompts, locale, messages]);
 
   const expandTraceDetail = useCallback((ref: string, rows: UIMessage[]) => {
     publishPages(pagesRef.current.map((page) => {
@@ -461,6 +584,9 @@ export function usePromptHistory(key: string | null, version: number, messages: 
   const resolvedOperation = currentScope && (loading || error) ? operation : null;
   const resolvedPageError = error
     ? ("key" in error ? t(`thread.history.errors.${error.key}`) : error.message)
+    : null;
+  const indexError = promptIndexSnapshot.error
+    ? (promptIndexSnapshot.error instanceof Error ? promptIndexSnapshot.error.message : String(promptIndexSnapshot.error))
     : null;
   const resolvedError = currentScope ? resolvedPageError ?? (loading ? null : indexError) : null;
   const searchRetryable = resolvedOperation === "search" && !(error && "key" in error && error.key === "changed");

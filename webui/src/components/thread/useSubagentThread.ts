@@ -1,90 +1,210 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import { usePageVisibility } from "@/hooks/usePageVisibility";
 import { fetchSubagentThread, fetchSubagentThreadTraceDetail } from "@/lib/api";
+import {
+  createClientScopedRegistry,
+  createKeyedSwrCache,
+  type KeyedSwrCache,
+} from "@/lib/client-swr-cache";
 import { isActiveSubagentTask } from "@/lib/subagent-tasks";
 import { projectWebuiThreadMessages } from "@/lib/thread-display-projection";
 import { projectThreadEvents } from "@/lib/thread-event-projection";
-import type { SubagentTaskSnapshot, ThreadProjectionEvent, UIMessage, WebuiThreadPersistedPayload } from "@/lib/types";
+import type {
+  SubagentTaskSnapshot,
+  ThreadProjectionEvent,
+  UIMessage,
+  WebuiThreadPersistedPayload,
+} from "@/lib/types";
+import { useOptionalClient } from "@/providers/ClientProvider";
 
-const LIVE_POLL_INTERVAL_MS = 1500;
+const LIVE_POLL_INTERVAL_MS = 1_500;
+const SUBAGENT_THREAD_MAX_ENTRIES = 24;
+const SUBAGENT_THREAD_TTL_MS = Number.MAX_SAFE_INTEGER;
+const EMPTY_EXPANDED_DETAILS: Record<string, ThreadProjectionEvent[]> = {};
 
-export function useSubagentThread({ token, sessionKey, task, historyEnabled }: {
+export interface CachedSubagentThread {
+  thread: WebuiThreadPersistedPayload;
+  taskRevision: number;
+  expandedDetails: Record<string, ThreadProjectionEvent[]>;
+}
+
+interface SubagentThreadStore {
+  cache: KeyedSwrCache<CachedSubagentThread>;
+  keysBySession: Map<string, Set<string>>;
+  detailInFlight: Map<string, Promise<void>>;
+}
+
+function createSubagentThreadStore(): SubagentThreadStore {
+  return {
+    cache: createKeyedSwrCache<CachedSubagentThread>({
+      ttlMs: SUBAGENT_THREAD_TTL_MS,
+      maxEntries: SUBAGENT_THREAD_MAX_ENTRIES,
+    }),
+    keysBySession: new Map(),
+    detailInFlight: new Map(),
+  };
+}
+
+const subagentThreadRegistry = createClientScopedRegistry<SubagentThreadStore>(
+  createSubagentThreadStore,
+  { onInvalidate: (store) => store.cache.invalidate() },
+);
+
+function subagentThreadCacheKey(sessionKey: string, taskId: string): string {
+  return `${sessionKey}:${taskId}`;
+}
+
+function trackSessionKey(store: SubagentThreadStore, sessionKey: string, cacheKey: string): void {
+  let set = store.keysBySession.get(sessionKey);
+  if (!set) {
+    set = new Set();
+    store.keysBySession.set(sessionKey, set);
+  }
+  set.add(cacheKey);
+}
+
+export function invalidateSubagentThread(client: object, sessionKey: string, taskId: string): void {
+  subagentThreadRegistry.peek(client)?.cache.invalidate(subagentThreadCacheKey(sessionKey, taskId));
+}
+
+export function invalidateSubagentThreadsForSession(client: object, sessionKey: string): void {
+  const store = subagentThreadRegistry.peek(client);
+  if (!store) return;
+  const keys = store.keysBySession.get(sessionKey);
+  if (!keys) return;
+  for (const key of keys) {
+    store.cache.invalidate(key);
+  }
+}
+
+export function useSubagentThread({ token, sessionKey, task, historyEnabled, client }: {
   token: string;
   sessionKey: string;
   task: SubagentTaskSnapshot;
   historyEnabled: boolean;
+  client?: object;
 }) {
   const pageVisible = usePageVisibility();
-  const [thread, setThread] = useState<WebuiThreadPersistedPayload | null>(null);
-  const [expandedDetails, setExpandedDetails] = useState<Record<string, ThreadProjectionEvent[]>>({});
-  const [error, setError] = useState<string | null>(null);
-  const refreshRef = useRef<(() => void) | null>(null);
-  const detailRequestsRef = useRef(new Map<string, Promise<void>>());
-  const scopeGenerationRef = useRef(0);
-  const taskId = task.task_id;
-  const active = isActiveSubagentTask(task);
+  const clientContext = useOptionalClient();
+  const effectiveClient = client ?? clientContext?.client;
+  const fallbackStoreRef = useRef<SubagentThreadStore | null>(null);
+  if (!fallbackStoreRef.current) {
+    fallbackStoreRef.current = createSubagentThreadStore();
+  }
+  const store = effectiveClient
+    ? subagentThreadRegistry.get(effectiveClient)
+    : fallbackStoreRef.current;
 
-  useEffect(() => {
-    scopeGenerationRef.current += 1;
-    detailRequestsRef.current.clear();
-    setExpandedDetails({});
-  }, [sessionKey, taskId]);
+  const taskId = task.task_id;
+  const taskRevision = task.revision;
+  const active = isActiveSubagentTask(task);
+  const cacheKey = subagentThreadCacheKey(sessionKey, taskId);
+
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const getToken = useCallback(
+    () => tokenRef.current || clientContext?.getToken() || "",
+    [clientContext],
+  );
+  const taskRevisionRef = useRef(taskRevision);
+  taskRevisionRef.current = taskRevision;
+
+  const subscribe = useCallback(
+    (listener: () => void) => store.cache.subscribe(cacheKey, listener),
+    [cacheKey, store],
+  );
+  const getSnapshot = useCallback(
+    () => store.cache.getSnapshot(cacheKey),
+    [cacheKey, store],
+  );
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const loadThread = useCallback(async (options?: {
+    force?: boolean;
+    bypassInFlight?: boolean;
+  }) => {
+    if (!historyEnabled) return;
+    trackSessionKey(store, sessionKey, cacheKey);
+    const cached = store.cache.peek(cacheKey);
+    const currentRevision = taskRevisionRef.current;
+    if (
+      !options?.force
+      && !options?.bypassInFlight
+      && cached
+      && cached.taskRevision === currentRevision
+      && store.cache.isFresh(cacheKey)
+    ) {
+      return;
+    }
+    try {
+      await store.cache.load(
+        cacheKey,
+        async (existing) => {
+          const payload = await fetchSubagentThread(getToken(), sessionKey, taskId, {
+            revision: existing?.thread.revision,
+            cached: existing?.thread,
+          });
+          const latest = store.cache.peek(cacheKey) ?? existing;
+          return {
+            thread: payload,
+            taskRevision: taskRevisionRef.current,
+            expandedDetails: latest?.expandedDetails ?? EMPTY_EXPANDED_DETAILS,
+          };
+        },
+        { force: true, bypassInFlight: options?.bypassInFlight },
+      );
+    } catch {
+      // Handled via snapshot.error / retained stale thread in KeyedSwrCache.
+    }
+  }, [cacheKey, getToken, historyEnabled, sessionKey, store, taskId]);
 
   useEffect(() => {
     if (!historyEnabled || !pageVisible) return;
-    let cancelled = false;
-    let refreshing = false;
-    let pending = false;
-    const controller = new AbortController();
-    const refresh = async () => {
-      if (refreshing) { pending = true; return; }
-      refreshing = true;
-      setError(null);
-      try {
-        const payload = await fetchSubagentThread(token, sessionKey, taskId, controller.signal);
-        if (!cancelled) setThread(payload);
-      } catch (reason) {
-        if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason));
-      } finally {
-        refreshing = false;
-        if (pending && !cancelled) { pending = false; void refresh(); }
-      }
-    };
-    refreshRef.current = () => { void refresh(); };
-    return () => { cancelled = true; refreshRef.current = null; controller.abort(); };
-  }, [historyEnabled, pageVisible, sessionKey, taskId, token]);
-
-  useEffect(() => {
-    refreshRef.current?.();
-  }, [historyEnabled, pageVisible, sessionKey, taskId, task.revision, token]);
+    void loadThread({ force: active });
+  }, [active, historyEnabled, loadThread, pageVisible, snapshot.invalidation, taskRevision]);
 
   useEffect(() => {
     if (!historyEnabled || !pageVisible || !active) return;
     const timer = window.setInterval(() => {
-      refreshRef.current?.();
+      void loadThread({ force: true });
     }, LIVE_POLL_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [historyEnabled, pageVisible, active, sessionKey, taskId]);
+  }, [active, historyEnabled, loadThread, pageVisible]);
 
   const loadTraceDetails = useCallback(async (refs: string[]) => {
     if (!historyEnabled || !refs.length) return;
-    const generation = scopeGenerationRef.current;
-    const requests = detailRequestsRef.current;
     await Promise.all(refs.map((ref) => {
-      const requestKey = `${sessionKey}:${taskId}:${ref}`;
-      const existing = requests.get(requestKey);
+      const current = store.cache.peek(cacheKey);
+      if (current?.expandedDetails[ref]) return Promise.resolve();
+      const requestKey = `${cacheKey}:${ref}`;
+      const existing = store.detailInFlight.get(requestKey);
       if (existing) return existing;
-      const request = fetchSubagentThreadTraceDetail(token, sessionKey, taskId, ref).then((detail) => {
-        if (scopeGenerationRef.current !== generation) return;
-        setExpandedDetails((prev) => (prev[ref] === detail.events ? prev : { ...prev, [ref]: detail.events }));
-      }).finally(() => {
-        if (requests.get(requestKey) === request) requests.delete(requestKey);
-      });
-      requests.set(requestKey, request);
+      const request = fetchSubagentThreadTraceDetail(getToken(), sessionKey, taskId, ref)
+        .then((detail) => {
+          const latest = store.cache.peek(cacheKey);
+          if (!latest) return;
+          if (latest.expandedDetails[ref] === detail.events) return;
+          store.cache.set(cacheKey, {
+            ...latest,
+            expandedDetails: { ...latest.expandedDetails, [ref]: detail.events },
+          });
+        })
+        .finally(() => {
+          if (store.detailInFlight.get(requestKey) === request) {
+            store.detailInFlight.delete(requestKey);
+          }
+        });
+      store.detailInFlight.set(requestKey, request);
       return request;
     }));
-  }, [historyEnabled, sessionKey, taskId, token]);
+  }, [cacheKey, getToken, historyEnabled, sessionKey, store, taskId]);
+
+  const thread = snapshot.data?.thread ?? null;
+  const expandedDetails = snapshot.data?.expandedDetails ?? EMPTY_EXPANDED_DETAILS;
+  const error = snapshot.error
+    ? (snapshot.error instanceof Error ? snapshot.error.message : String(snapshot.error))
+    : null;
 
   const messages = useMemo(() => {
     if (historyEnabled) {
@@ -115,7 +235,10 @@ export function useSubagentThread({ token, sessionKey, task, historyEnabled }: {
     return summary;
   }, [expandedDetails, historyEnabled, taskId, task.task_description, task.created_at, task.completed_at, task.result, thread]);
 
-  const retry = useCallback(() => refreshRef.current?.(), []);
+  const retry = useCallback(() => {
+    void loadThread({ force: true, bypassInFlight: true });
+  }, [loadThread]);
+
   const loading = historyEnabled && thread === null && error === null;
   return { messages, loading, error, activeTurnId: thread?.active_turn_id, retry, thread, loadTraceDetails };
 }

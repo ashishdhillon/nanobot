@@ -5,6 +5,8 @@ import { ThreadShell } from "@/components/thread/ThreadShell";
 import { ToastProvider } from "@/components/ui/toast";
 import * as clipboard from "@/lib/clipboard";
 import { CLI_APPS_CHANGED_EVENT } from "@/lib/cli-app-events";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
+import { getToolsCatalog } from "@/lib/tools-catalog-cache";
 import type { CliAppsPayload } from "@/lib/types";
 import {
   makeClient,
@@ -358,5 +360,79 @@ describe("ThreadShell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     expect(client.sendMessage).not.toHaveBeenCalled();
     expect(await screen.findByText("Trigger name already exists.")).toBeVisible();
+  });
+
+  it("caches slash commands and installed CLI apps per client, reuses populated ToolsCatalog, and revalidates on client invalidation", async () => {
+    const client = makeClient();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/commands")) {
+        return httpJson({
+          commands: [{
+            command: "/inspect", title: "Inspect session", description: "Inspect a session.",
+            icon: "history", arg_hint: "[n]", lifecycle: "side_channel", accepts_args: true,
+          }],
+        });
+      }
+      if (url.includes("cli-apps")) {
+        return httpJson({
+          apps: [{
+            name: "gimp", display_name: "GIMP", category: "image", description: "Image editing",
+            requires: "", source: "harness", entry_point: "cli-anything-gimp",
+            install_supported: true, installed: true, available: true, status: "installed",
+            logo_url: null, brand_color: "#5C5543", skill_installed: true,
+          }],
+          installed_count: 1,
+        });
+      }
+      if (url.includes("mcp-presets")) {
+        return httpJson({ presets: [], installed_count: 0 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Mount two ThreadShell panes on the same client: /api/commands dedupes to 1 call
+    const first = render(wrap(client, <ThreadShell session={session("pane-1")} title="Pane 1" onToggleSidebar={() => {}} />));
+    const second = render(wrap(client, <ThreadShell session={session("pane-2")} title="Pane 2" onToggleSidebar={() => {}} />));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/commands"))).toHaveLength(1);
+    });
+
+    // Open @ in pane 1 -> fetches cli-apps?installed_only=1 once; opening @ in pane 2 reuses client cache
+    const inputs = screen.getAllByLabelText("Message input");
+    fireEvent.change(inputs[0], { target: { value: "@", selectionStart: 1 } });
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("cli-apps"))).toHaveLength(1);
+    });
+    fireEvent.change(inputs[1], { target: { value: "@", selectionStart: 1 } });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("cli-apps"))).toHaveLength(1);
+
+    // Client invalidation (onReady) revalidates both slash commands and requested CLI apps
+    act(() => invalidateClientCaches(client));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/commands"))).toHaveLength(2);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("cli-apps"))).toHaveLength(2);
+    });
+    first.unmount();
+    second.unmount();
+
+    // Fresh client with ToolsCatalog already populated by Settings -> Apps skips cli-apps?installed_only=1 completely
+    const warmClient = makeClient();
+    getToolsCatalog(warmClient, "tok").setCliApps({
+      apps: [{
+        name: "blender", display_name: "Blender", category: "3d", description: "3D suite",
+        requires: "", source: "harness", entry_point: "cli-anything-blender",
+        install_supported: true, installed: true, available: true, status: "installed",
+        logo_url: null, brand_color: "#EA7600", skill_installed: true,
+      }],
+      installed_count: 1,
+    });
+    const beforeCliCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("cli-apps")).length;
+    render(wrap(warmClient, <ThreadShell session={session("warm-pane")} title="Warm" onToggleSidebar={() => {}} />));
+    const warmInput = await screen.findByLabelText("Message input");
+    fireEvent.change(warmInput, { target: { value: "@", selectionStart: 1 } });
+    expect(screen.getByRole("option", { name: /@blender/i })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).includes("cli-apps"))).toHaveLength(beforeCliCalls);
   });
 });

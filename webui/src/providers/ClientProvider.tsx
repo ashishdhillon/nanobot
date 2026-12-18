@@ -61,6 +61,10 @@ export function ClientProvider({
   );
 }
 
+export function useOptionalClient(): ClientContextValue | null {
+  return useContext(ClientContext);
+}
+
 export function useClient(): ClientContextValue {
   const ctx = useContext(ClientContext);
   if (!ctx) {

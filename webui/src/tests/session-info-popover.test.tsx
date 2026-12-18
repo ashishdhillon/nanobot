@@ -6,10 +6,16 @@ import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
 import { AutomationDeletionProvider } from "@/components/AutomationDeletion";
 import { TOAST_ACTION_MS, ToastProvider } from "@/components/ui/toast";
 import { setAppLanguage } from "@/i18n";
-import type { WebUIMutationTransport } from "@/lib/api";
+import {
+  AUTOMATION_BINDINGS_CHANGED,
+  SESSION_DELETED,
+  type WebUIMutationTransport,
+} from "@/lib/api";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 
 const requestMutation = vi.fn();
-const client: WebUIMutationTransport = { requestMutation };
+const makeClient = (): WebUIMutationTransport => ({ requestMutation });
+let client: WebUIMutationTransport = makeClient();
 
 function automationJob(
   nextRunAt = Date.now() + 3_600_000,
@@ -41,6 +47,7 @@ describe("SessionInfoPopover", () => {
   beforeEach(async () => {
     await setAppLanguage("en");
     requestMutation.mockReset();
+    client = makeClient();
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue(automationsResponse([automationJob()])),
@@ -97,35 +104,54 @@ describe("SessionInfoPopover", () => {
       cleanup();
     }
 
-    // 2. Skeleton on initial request, keeps jobs on reopen/failed refresh, resets on session change
+    // 2. Skeleton on initial request, keeps jobs on reopen/failed refresh, resets on uncached session change, instant on A->B->A
     {
-      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(automationsResponse([automationJob()])));
+      const subClient = makeClient();
+      const fetchMock = vi.fn().mockResolvedValue(automationsResponse([automationJob()]));
+      vi.stubGlobal("fetch", fetchMock);
       let finish!: (response: Response) => void;
-      vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-      const view = render(<SessionInfoPopover client={client} sessionKey="websocket:chat-1" token="tok" />);
+      fetchMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      const view = render(<SessionInfoPopover client={subClient} sessionKey="websocket:chat-1" token="tok" />);
       await user.click(screen.getByRole("button", { name: "Automations for this chat" }));
       expect(screen.getByRole("status", { name: "Loading automations" })).toHaveAttribute("aria-busy", "true");
       await act(async () => finish(automationsResponse([automationJob()])));
       expect(await screen.findByRole("button", { name: /Morning check/ })).toBeVisible();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Reopen within TTL: instant cache hit, zero skeleton, zero refetch
       await user.keyboard("{Escape}");
-      let fail!: (error: Error) => void;
-      vi.mocked(fetch).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
       await user.click(screen.getByRole("button", { name: "Automations for this chat" }));
       expect(screen.getByRole("button", { name: /Morning check/ })).toBeVisible();
       expect(screen.queryByRole("status", { name: "Loading automations" })).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Failed background refresh keeps cached jobs visible
+      let fail!: (error: Error) => void;
+      fetchMock.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
       await act(async () => fail(new Error("Refresh failed")));
       expect(screen.getByRole("button", { name: /Morning check/ })).toBeVisible();
-      vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-      view.rerender(<SessionInfoPopover client={client} sessionKey="websocket:chat-2" token="tok" />);
+
+      // Switch to uncached session B -> shows skeleton then empty
+      fetchMock.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      view.rerender(<SessionInfoPopover client={subClient} sessionKey="websocket:chat-2" token="tok" />);
       expect(screen.queryByRole("button", { name: /Morning check/ })).not.toBeInTheDocument();
       expect(screen.getByRole("status", { name: "Loading automations" })).toBeVisible();
       await act(async () => finish(automationsResponse([])));
       expect(await screen.findByText("No automations in this session yet.")).toBeVisible();
+
+      // Switch back to session A -> instant cached jobs, zero skeleton, zero refetch
+      view.rerender(<SessionInfoPopover client={subClient} sessionKey="websocket:chat-1" token="tok" />);
+      expect(screen.getByRole("button", { name: /Morning check/ })).toBeVisible();
+      expect(screen.queryByRole("status", { name: "Loading automations" })).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
       cleanup();
     }
 
     // 3. Coalesces focus refreshes while a session automation request is in flight
     {
+      const subClient = makeClient();
       let resolveRequest!: (response: Response) => void;
       const pendingRequest = new Promise<Response>((resolve) => {
         resolveRequest = resolve;
@@ -135,7 +161,7 @@ describe("SessionInfoPopover", () => {
 
       render(
         <SessionInfoPopover
-          client={client}
+          client={subClient}
           sessionKey="websocket:chat-1"
           token="tok"
         />,
@@ -204,13 +230,14 @@ describe("SessionInfoPopover", () => {
 
     // 2. Blocks Escape and outside clicks while saving edit, keeps error and draft
     {
+      const subClient = makeClient();
       requestMutation.mockReset();
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(automationsResponse([automationJob()])));
       let failSave!: (error: Error) => void;
       requestMutation.mockImplementationOnce(() => new Promise((_, reject) => { failSave = reject; }));
       render(
         <SessionInfoPopover
-          client={client}
+          client={subClient}
           sessionKey="websocket:chat-1"
           token="tok"
         />,
@@ -245,11 +272,12 @@ describe("SessionInfoPopover", () => {
 
     // 3. Deletion waits for the Undo window; failures remain visible after the detail closes.
     {
+      const subClient = makeClient();
       requestMutation.mockReset();
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(automationsResponse([automationJob()])));
       requestMutation.mockRejectedValueOnce(new Error("Could not delete schedule"));
       render(<ToastProvider><AutomationDeletionProvider>
-        <SessionInfoPopover client={client} sessionKey="websocket:chat-1" token="tok" />
+        <SessionInfoPopover client={subClient} sessionKey="websocket:chat-1" token="tok" />
       </AutomationDeletionProvider></ToastProvider>);
       await user.click(screen.getByRole("button", { name: "Automations for this chat" }));
       await user.click(await screen.findByRole("button", { name: /Morning check/ }));
@@ -294,6 +322,7 @@ describe("SessionInfoPopover", () => {
 
     // 2. Short pending label for deferred automations
     {
+      const subClient = makeClient();
       vi.stubGlobal(
         "fetch",
         vi.fn().mockResolvedValue(
@@ -303,7 +332,7 @@ describe("SessionInfoPopover", () => {
 
       render(
         <SessionInfoPopover
-          client={client}
+          client={subClient}
           sessionKey="websocket:chat-1"
           token="tok"
         />,
@@ -318,6 +347,7 @@ describe("SessionInfoPopover", () => {
 
     // 3. Actual message and command received by a local trigger
     {
+      const subClient = makeClient();
       vi.stubGlobal(
         "fetch",
         vi.fn().mockResolvedValue(
@@ -341,7 +371,7 @@ describe("SessionInfoPopover", () => {
 
       render(
         <SessionInfoPopover
-          client={client}
+          client={subClient}
           sessionKey="websocket:chat-1"
           token="tok"
         />,
@@ -389,4 +419,58 @@ describe("SessionInfoPopover", () => {
     );
     expect(screen.getByText("No automations in this session yet.")).toBeInTheDocument();
   }, 8000);
+
+  it("shares cache across remounts, writes through mutations without leaking global jobs, and invalidates on events", async () => {
+    const user = userEvent.setup();
+    const job1 = automationJob();
+    const renamedJob = { ...job1, name: "Afternoon check" };
+    const unrelatedGlobalJob = { ...automationJob(), id: "job-other", name: "Other chat task" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(automationsResponse([job1]))
+      .mockResolvedValueOnce(automationsResponse([renamedJob]))
+      .mockResolvedValueOnce(automationsResponse([]));
+    vi.stubGlobal("fetch", fetchMock);
+    requestMutation.mockResolvedValue({ jobs: [renamedJob, unrelatedGlobalJob] });
+
+    const first = render(<SessionInfoPopover client={client} sessionKey="websocket:chat-1" token="tok" />);
+    await user.click(screen.getByRole("button", { name: "Automations for this chat" }));
+    expect(await screen.findByRole("button", { name: /Morning check/ })).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Edit job: writes through only the matching job into session cache
+    await user.click(screen.getByRole("button", { name: /Morning check/ }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = await screen.findByRole("dialog", { name: "Edit task" });
+    const nameInput = within(editor).getByRole("textbox", { name: "Name" });
+    await user.clear(nameInput);
+    await user.type(nameInput, "Afternoon check");
+    await user.click(within(editor).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit task" })).not.toBeInTheDocument());
+    first.unmount();
+
+    // Remount on same client: instant updated job, zero skeleton, zero refetch, no leaked global job
+    const second = render(<SessionInfoPopover client={client} sessionKey="websocket:chat-1" token="tok" />);
+    await user.click(screen.getByRole("button", { name: "Automations for this chat" }));
+    expect(screen.getByRole("button", { name: /Afternoon check/ })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Other chat task/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading automations" })).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Client invalidation (onReady) revalidates in background without flashing skeleton
+    act(() => invalidateClientCaches(client));
+    expect(screen.getByRole("button", { name: /Afternoon check/ })).toBeVisible();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // AUTOMATION_BINDINGS_CHANGED & SESSION_DELETED invalidate / drop entry
+    act(() => {
+      window.dispatchEvent(new Event(AUTOMATION_BINDINGS_CHANGED));
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(await screen.findByText("No automations in this session yet.")).toBeVisible();
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(SESSION_DELETED, { detail: { key: "websocket:chat-1" } }));
+    });
+    second.unmount();
+  });
 });

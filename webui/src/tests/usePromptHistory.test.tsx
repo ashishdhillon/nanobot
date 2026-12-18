@@ -3,9 +3,10 @@ import { createRef, type ReactNode } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import * as api from "@/lib/api";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { NanobotClient } from "@/lib/nanobot-client";
 import { ClientProvider } from "@/providers/ClientProvider";
-import type { UIMessage, WebuiThreadPersistedPayload } from "@/lib/types";
+import type { PromptIndex, UIMessage, WebuiThreadPersistedPayload } from "@/lib/types";
 import { ThreadViewport, type ThreadViewportHandle } from "@/components/thread/ThreadViewport";
 import { ThreadMessages } from "@/components/thread/ThreadMessages";
 import { projectThreadEvents } from "@/lib/thread-event-projection";
@@ -792,4 +793,60 @@ it("localizes history errors and empty prompt fallback labels in non-English loc
   } finally {
     await act(async () => { await setAppLanguage("en"); });
   }
+});
+
+it("caches prompt indexes per client across A->B->A switches, forwards cached snapshots, dedupes concurrent loads, and respects generation/invalidation", async () => {
+  const client = new NanobotClient({ url: "ws://localhost:8765", reconnect: false });
+  const sharedWrapper = ({ children }: { children: ReactNode }) => (
+    <ClientProvider client={client} token="test" webuiCapabilities={["webui.prompt-navigation.v1"]}>
+      {children}
+    </ClientProvider>
+  );
+  const promptsA = [{ id: "a1", preview: "First A", answerPreview: "Ans A", createdAt: 1, cursor: "0", turnId: "ta1" }];
+  const promptsB = [{ id: "b1", preview: "First B", answerPreview: "Ans B", createdAt: 2, cursor: "0", turnId: "tb1" }];
+  const snapA = { prompts: promptsA, revision: "rev-a-1" };
+  const snapB = { prompts: promptsB, revision: "rev-b-1" };
+
+  let resolveReturnA!: (value: PromptIndex) => void;
+  vi.mocked(api.fetchPromptIndex)
+    .mockResolvedValueOnce(snapA)
+    .mockResolvedValueOnce(snapB)
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveReturnA = resolve; }))
+    .mockResolvedValueOnce({ prompts: [{ id: "a2", preview: "Rewritten A", answerPreview: "", createdAt: 3, cursor: "0", turnId: "ta2" }], revision: "rev-a-gen2" })
+    .mockResolvedValueOnce(snapA);
+
+  const { result, rerender } = renderHook(
+    ({ key, generation }: { key: string; generation?: string | null }) => usePromptHistory(key, 1, [], generation),
+    { wrapper: sharedWrapper, initialProps: { key: "a", generation: "gen-1" as string | null } },
+  );
+  await waitFor(() => expect(result.current.prompts.map((p) => p.id)).toEqual(["a1"]));
+
+  // Switch A -> B
+  rerender({ key: "b", generation: "gen-1" });
+  expect(result.current.prompts).toEqual([]);
+  await waitFor(() => expect(result.current.prompts.map((p) => p.id)).toEqual(["b1"]));
+
+  // Switch B -> A: A's prompts hydrate synchronously on render 0 (never vanish) while forwarding cached snapshot for 304/since
+  rerender({ key: "a", generation: "gen-1" });
+  expect(result.current.prompts.map((p) => p.id)).toEqual(["a1"]);
+  await waitFor(() => expect(api.fetchPromptIndex).toHaveBeenCalledTimes(3));
+  expect(api.fetchPromptIndex).toHaveBeenLastCalledWith("test", "a", expect.any(AbortSignal), snapA);
+
+  // Concurrent second mount on key "a" dedupes with in-flight request
+  const secondPane = renderHook(() => usePromptHistory("a", 1, [], "gen-1"), { wrapper: sharedWrapper });
+  expect(secondPane.result.current.prompts.map((p) => p.id)).toEqual(["a1"]);
+  expect(api.fetchPromptIndex).toHaveBeenCalledTimes(3);
+  await act(async () => resolveReturnA(snapA));
+  secondPane.unmount();
+
+  // Generation change drops stale snapshot and fetches without forwarding old snapshot
+  rerender({ key: "a", generation: "gen-2" });
+  expect(result.current.prompts).toEqual([]);
+  await waitFor(() => expect(result.current.prompts.map((p) => p.id)).toEqual(["a2"]));
+  expect(api.fetchPromptIndex).toHaveBeenLastCalledWith("test", "a", expect.any(AbortSignal), undefined);
+
+  // Client invalidation keeps current prompts visible while conditionally revalidating
+  act(() => invalidateClientCaches(client));
+  expect(result.current.prompts.map((p) => p.id)).toEqual(["a2"]);
+  await waitFor(() => expect(api.fetchPromptIndex).toHaveBeenCalledTimes(5));
 });

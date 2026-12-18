@@ -1,12 +1,27 @@
+import { createClientScopedRegistry } from "@/lib/client-swr-cache";
 import type { FilePreviewPayload } from "@/lib/types";
 
 const FRESH_MS = 5_000;
 const RETAIN_MS = 60_000;
 const MAX_ENTRIES = 4;
 const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_PREVIEW_SESSIONS = 12;
+
+export interface FilePreviewResource {
+  peek(path: string): FilePreviewPayload | undefined;
+  load(path: string): Promise<FilePreviewPayload>;
+  clear(): void;
+}
+
+type ManagedFilePreviewResource = FilePreviewResource & {
+  _setFetchPreview(nextFetch: (path: string) => Promise<FilePreviewPayload>): void;
+};
 
 /** Short-lived, in-memory only. The caller owns one resource per session/loader. */
-export function createFilePreviewResource(fetchPreview: (path: string) => Promise<FilePreviewPayload>) {
+export function createFilePreviewResource(
+  fetchPreview: (path: string) => Promise<FilePreviewPayload>,
+): FilePreviewResource {
+  let fetchImpl = fetchPreview;
   const entries = new Map<string, {
     payload?: FilePreviewPayload;
     pending?: Promise<FilePreviewPayload>;
@@ -28,7 +43,7 @@ export function createFilePreviewResource(fetchPreview: (path: string) => Promis
     entries.delete(path);
     entries.set(path, entry);
     while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value!);
-    entry.pending = Promise.resolve().then(() => fetchPreview(path)).then((payload) => {
+    entry.pending = Promise.resolve().then(() => fetchImpl(path)).then((payload) => {
       // An evicted request may finish, but must not put its data back into the cache.
       if (entries.get(path) === entry) {
         entry.payload = payload;
@@ -49,5 +64,52 @@ export function createFilePreviewResource(fetchPreview: (path: string) => Promis
     });
     return entry.pending;
   };
-  return { peek, load };
+  const clear = () => {
+    entries.clear();
+  };
+  return Object.assign({ peek, load, clear }, {
+    _setFetchPreview(nextFetch: (path: string) => Promise<FilePreviewPayload>) {
+      fetchImpl = nextFetch;
+    },
+  });
+}
+
+const clientFilePreviewRegistry = createClientScopedRegistry<Map<string, ManagedFilePreviewResource>>(
+  () => new Map(),
+  {
+    onInvalidate: (sessions) => {
+      for (const resource of sessions.values()) resource.clear();
+      sessions.clear();
+    },
+  },
+);
+
+export function getClientFilePreviewResource(
+  client: object,
+  sessionKey: string,
+  fetchPreview: (path: string) => Promise<FilePreviewPayload>,
+): FilePreviewResource {
+  const sessions = clientFilePreviewRegistry.get(client);
+  let resource = sessions.get(sessionKey);
+  if (resource) {
+    sessions.delete(sessionKey);
+    sessions.set(sessionKey, resource);
+    resource._setFetchPreview(fetchPreview);
+    return resource;
+  }
+  resource = createFilePreviewResource(fetchPreview) as ManagedFilePreviewResource;
+  sessions.set(sessionKey, resource);
+  while (sessions.size > MAX_PREVIEW_SESSIONS) {
+    const oldestKey = sessions.keys().next().value!;
+    sessions.get(oldestKey)?.clear();
+    sessions.delete(oldestKey);
+  }
+  return resource;
+}
+
+export function deleteClientSessionFilePreviews(client: object, sessionKey: string): void {
+  const sessions = clientFilePreviewRegistry.peek(client);
+  if (!sessions) return;
+  sessions.get(sessionKey)?.clear();
+  sessions.delete(sessionKey);
 }

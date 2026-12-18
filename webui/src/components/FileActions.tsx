@@ -2,7 +2,12 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import * as Menu from "@radix-ui/react-menu";
 import { useTranslation } from "react-i18next";
 
-import { FileActionsContext, FileActionsProvider, useFilePreviewLoader } from "@/components/file-actions-context";
+import {
+  FileActionsContext,
+  FileActionsProvider,
+  useFilePreviewLoader,
+  useFilePreviewPeek,
+} from "@/components/file-actions-context";
 import { floatingItemClassName, floatingItemFocusClassName, floatingSurfaceClassName, floatingSurfaceMotionClassName } from "@/components/ui/floating-surface";
 import { useFloatingPortal } from "@/components/ui/floating-portal";
 import { AnimatedPresencePanel } from "@/components/ui/motion-primitives";
@@ -13,7 +18,7 @@ import { markKeyboardFocus } from "@/lib/focus-modality";
 import type { FileReferenceMetadata } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export { FileActionsProvider, useFilePreviewLoader };
+export { FileActionsProvider, useFilePreviewLoader, useFilePreviewPeek };
 
 const itemClassName = `${floatingItemClassName} ${floatingItemFocusClassName} cursor-default data-[disabled]:pointer-events-none data-[disabled]:opacity-50`;
 
@@ -29,10 +34,15 @@ export function FileActions({
   const { t } = useTranslation();
   const showToast = useToast();
   const [open, setOpen] = useState(false);
-  const [resolved, setResolved] = useState<FileReferenceMetadata | null>(null);
+  const resolveMetadata = context?.resolveMetadata;
+  const peekMetadata = context?.peekMetadata;
+  const [resolvedState, setResolvedState] = useState<{
+    resolveMetadata: typeof resolveMetadata;
+    path: string;
+    value: FileReferenceMetadata;
+  } | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
-  const resolveMetadata = context?.resolveMetadata;
   const portal = useFloatingPortal();
   const surfaceRef = useOverlaySurfaceRef<HTMLDivElement>("overlay");
   const point = useRef({ x: 0, y: 0 });
@@ -46,9 +56,17 @@ export function FileActions({
     setOpen(next);
   };
 
+  const peeked = !metadata && open ? peekMetadata?.(path) ?? null : null;
+  const resolved = metadata
+    ?? (resolvedState && resolvedState.resolveMetadata === resolveMetadata && resolvedState.path === path
+      ? resolvedState.value
+      : null)
+    ?? peeked;
+
   useEffect(() => {
     let cancelled = false;
-    setResolved(metadata ?? null);
+    const initial = metadata ?? (open ? peekMetadata?.(path) ?? null : null);
+    setResolvedState(initial ? { resolveMetadata, path, value: initial } : null);
     setLoadFailed(false);
     setCopyStatus(null);
     if (open && !metadata && resolveMetadata) {
@@ -56,11 +74,13 @@ export function FileActions({
         if (typeof value.path !== "string" || !(value.relative_path === null || typeof value.relative_path === "string")) {
           throw new Error("File metadata is unavailable on this gateway");
         }
-        if (!cancelled) setResolved(value);
-      }).catch(() => { if (!cancelled) setLoadFailed(true); });
+        if (!cancelled) setResolvedState({ resolveMetadata, path, value });
+      }).catch(() => {
+        if (!cancelled && !initial) setLoadFailed(true);
+      });
     }
     return () => { cancelled = true; copyGeneration.current += 1; };
-  }, [open, path, metadata, resolveMetadata]);
+  }, [open, path, metadata, resolveMetadata, peekMetadata]);
 
   const copy = async (value: string) => {
     const generation = ++copyGeneration.current;

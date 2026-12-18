@@ -4,6 +4,9 @@ import { LinkPreviewProvider } from "@/components/LinkPreview";
 import { UserMessageText } from "@/components/UserMessageText";
 import { WebLink } from "@/components/WebLink";
 import { fetchLinkPreview } from "@/lib/api";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
+import { NanobotClient } from "@/lib/nanobot-client";
+import { ClientProvider } from "@/providers/ClientProvider";
 
 vi.mock("@/lib/api", () => ({ fetchLinkPreview: vi.fn() }));
 beforeEach(() => { vi.mocked(fetchLinkPreview).mockReset(); });
@@ -83,4 +86,73 @@ it("shows the host while loading and hides a broken thumbnail without dropping t
   expect(card.querySelector("img")).toBeNull();
   expect(tooltip).toHaveTextContent("Documentation");
   expect(tooltip).toHaveTextContent("Guide and reference");
+});
+
+it("hydrates cached link previews synchronously on re-hover without spinner flash, preserves cache across remounts and token rotation, and clears on client invalidation", async () => {
+  const client = new NanobotClient({ url: "ws://localhost:8765", reconnect: false });
+  const href = "https://example.org/guide";
+  const otherHref = "https://example.org/other";
+  vi.mocked(fetchLinkPreview)
+    .mockResolvedValueOnce({ title: "Guide Title", domain: "example.org", description: "Cached summary", image: null })
+    .mockResolvedValueOnce({ title: "Other Title", domain: "example.org", description: "Other summary", image: null })
+    .mockResolvedValueOnce({ title: "Fresh Title", domain: "example.org", description: "After reconnect", image: null });
+
+  const view = render(
+    <ClientProvider client={client} token="tok-1">
+      <LinkPreviewProvider token="tok-1">
+        <WebLink href={href}>Guide</WebLink>
+        <WebLink href={otherHref}>Other</WebLink>
+      </LinkPreviewProvider>
+    </ClientProvider>,
+  );
+
+  // First focus fetches and caches
+  const link = screen.getByRole("link", { name: "Guide" });
+  act(() => link.focus());
+  await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("Guide Title"));
+  expect(fetchLinkPreview).toHaveBeenCalledTimes(1);
+  expect(fetchLinkPreview).toHaveBeenLastCalledWith("tok-1", href);
+  fireEvent.keyDown(link, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+
+  // Token rotation on same client preserves cached preview and uses new token for new URLs
+  view.rerender(
+    <ClientProvider client={client} token="tok-2">
+      <LinkPreviewProvider token="tok-2">
+        <WebLink href={href}>Guide</WebLink>
+        <WebLink href={otherHref}>Other</WebLink>
+      </LinkPreviewProvider>
+    </ClientProvider>,
+  );
+  act(() => screen.getByRole("link", { name: "Other" }).focus());
+  await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("Other Title"));
+  expect(fetchLinkPreview).toHaveBeenLastCalledWith("tok-2", otherHref);
+  view.unmount();
+
+  // Remount on same client: re-hovering Guide hydrates synchronously with zero spinner flash and zero refetch
+  const remounted = render(
+    <ClientProvider client={client} token="tok-2">
+      <LinkPreviewProvider token="tok-2">
+        <WebLink href={href}>Guide</WebLink>
+      </LinkPreviewProvider>
+    </ClientProvider>,
+  );
+  const remountedLink = screen.getByRole("link", { name: "Guide" });
+  act(() => remountedLink.focus());
+  const instantTooltip = screen.getByRole("tooltip");
+  expect(instantTooltip).toHaveTextContent("Guide Title");
+  expect(instantTooltip.querySelector("svg.animate-spin")).toBeNull();
+  expect(fetchLinkPreview).toHaveBeenCalledTimes(2);
+  fireEvent.keyDown(remountedLink, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+
+  // Client invalidation (onReady) clears cached previews
+  act(() => invalidateClientCaches(client));
+  act(() => {
+    remountedLink.blur();
+    remountedLink.focus();
+  });
+  await waitFor(() => expect(screen.getByRole("tooltip")).toHaveTextContent("Fresh Title"));
+  expect(fetchLinkPreview).toHaveBeenCalledTimes(3);
+  remounted.unmount();
 });

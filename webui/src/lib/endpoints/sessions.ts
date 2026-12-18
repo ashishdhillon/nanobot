@@ -85,6 +85,8 @@ export async function listSessions(
   });
 }
 
+export const SESSION_DELETED = "nanobot:session-deleted";
+
 export async function deleteSession(
   transport: WebUIMutationTransport,
   key: string,
@@ -99,7 +101,12 @@ export async function deleteSession(
       ...(options?.confirmedAutomationIds?.length ? { confirmed_automation_ids: options.confirmedAutomationIds } : {}),
     },
   );
-  if (options?.confirmedAutomationIds?.length && result.deleted) notifyAutomationBindingsChanged();
+  if (result.deleted) {
+    if (options?.confirmedAutomationIds?.length) notifyAutomationBindingsChanged();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent<{ key: string }>(SESSION_DELETED, { detail: { key } }));
+    }
+  }
   return result;
 }
 

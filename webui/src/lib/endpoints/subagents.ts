@@ -1,9 +1,16 @@
 import type {
   PromotedSubagentChat, SubagentTaskSnapshot, SubagentTasksPayload, WebuiThreadPersistedPayload,
 } from "../types";
+import { fetchWithTimeout } from "../http";
 import { isSubagentTask } from "../subagent-tasks";
-import { request, type WebUIMutationTransport, mutation } from "./transport";
+import { ApiError, request, type WebUIMutationTransport, mutation } from "./transport";
 import { isRecord, parseWebuiThreadPayload } from "./history";
+
+export interface FetchSubagentThreadOptions {
+  signal?: AbortSignal;
+  revision?: string;
+  cached?: WebuiThreadPersistedPayload;
+}
 
 export async function fetchSubagentTasks(
   token: string,
@@ -30,14 +37,43 @@ export async function fetchSubagentThread(
   token: string,
   sessionKey: string,
   taskId: string,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | FetchSubagentThreadOptions,
 ): Promise<WebuiThreadPersistedPayload> {
-  const payload = await request<unknown>(
+  const options: FetchSubagentThreadOptions = signalOrOptions instanceof AbortSignal
+    ? { signal: signalOrOptions }
+    : (signalOrOptions ?? {});
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (options.revision) {
+    headers["If-None-Match"] = `"${options.revision}"`;
+  }
+  const res = await fetchWithTimeout(
     `/api/sessions/${encodeURIComponent(sessionKey)}/subagents/${encodeURIComponent(taskId)}/webui-thread`,
-    token,
-    { signal, cache: "no-store" },
+    {
+      headers,
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: options.signal,
+    },
   );
-  return parseWebuiThreadPayload(payload);
+  if (res.status === 304 && options.cached) {
+    return options.cached;
+  }
+  if (!res.ok) {
+    const text = typeof res.text === "function" ? (await res.text()).trim() : "";
+    let message = text;
+    if (text.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(text);
+        if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error.trim()) {
+          message = parsed.error.trim();
+        }
+      } catch {
+        // Keep raw gateway text when error body is not valid JSON.
+      }
+    }
+    throw new ApiError(res.status, message || `HTTP ${res.status}`);
+  }
+  return parseWebuiThreadPayload(await res.json());
 }
 
 export async function promoteSubagentTask(
