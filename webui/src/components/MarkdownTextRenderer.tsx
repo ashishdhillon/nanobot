@@ -109,10 +109,22 @@ function AvailableFileReferenceChip({
 }: ComponentProps<typeof FileReferenceChip>) {
   const path = props.previewPath || props.tooltipPath || props.path;
   const resolve = useFilePreviewAvailabilityResolver();
-  const [result, setResult] = useState<AvailabilityResult | null>(null);
+  const peeked = resolve && onOpen ? resolve.peek?.(path) : undefined;
+  const [result, setResult] = useState<AvailabilityResult | null>(() =>
+    peeked !== undefined && resolve ? { available: peeked, path, resolve } : null,
+  );
 
   useEffect(() => {
     if (!resolve || !onOpen) return;
+    const cached = resolve.peek?.(path);
+    if (cached !== undefined) {
+      setResult((prev) => (
+        prev?.resolve === resolve && prev.path === path && prev.available === cached
+          ? prev
+          : { available: cached, path, resolve }
+      ));
+      return;
+    }
     let cancelled = false;
     resolve(path)
       .then((available) => {
@@ -126,11 +138,10 @@ function AvailableFileReferenceChip({
     };
   }, [onOpen, path, resolve]);
 
-  const resolvedAvailable = !resolve || (
-    result?.resolve === resolve
-    && result.path === path
-    && result.available
-  );
+  const effectiveAvailable = result && result.resolve === resolve && result.path === path
+    ? result.available
+    : peeked;
+  const resolvedAvailable = !resolve || effectiveAvailable === true;
   return (
     <FileReferenceChip
       {...props}

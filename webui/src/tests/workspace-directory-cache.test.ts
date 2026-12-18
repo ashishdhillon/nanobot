@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { createWorkspaceDirectoryCache } from "@/lib/workspace-directory-cache";
-import type { WorkspaceDirectoriesPayload } from "@/lib/types";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
+import {
+  createWorkspaceDirectoryCache,
+  getClientWorkspaceCatalogResource,
+  getClientWorkspaceDirectoryCache,
+  updateClientWorkspaceFavorites,
+} from "@/lib/workspace-directory-cache";
+import type { WorkspaceDirectoriesPayload, WorkspacesPayload } from "@/lib/types";
 
 const directory: WorkspaceDirectoriesPayload = {
   path: "/srv/workspace", parent: "/srv", entries: [], truncated: false,
@@ -51,5 +57,41 @@ describe("workspace directory cache", () => {
     expect(cache.peek("/srv/workspace", "", false)).toBeUndefined();
     await expect(cache.load("/srv/workspace", "", false)).resolves.toBe(directory);
     expect(browse).toHaveBeenCalledTimes(2);
+  });
+
+  it("scopes directory and workspace catalog caches per client, writes through favorites, and invalidates on client ready", async () => {
+    const clientA = {};
+    const clientB = {};
+    const browseA = vi.fn().mockResolvedValue(directory);
+    const browseB = vi.fn().mockResolvedValue({ ...directory, host: "other-host" });
+
+    const dirA = getClientWorkspaceDirectoryCache(clientA, browseA);
+    await dirA.load("/srv/workspace", "", false, true);
+    expect(getClientWorkspaceDirectoryCache(clientA, browseA).peek("/srv/workspace", "", false, true)).toBe(directory);
+    expect(getClientWorkspaceDirectoryCache(clientB, browseB).peek("/srv/workspace", "", false, true)).toBeUndefined();
+
+    const catalogPayload: WorkspacesPayload = {
+      schema_version: 1,
+      default_access_mode: "default",
+      default_scope: { project_path: "/srv/workspace", access_mode: "restricted" },
+      recent_projects: [],
+      favorite_projects: [],
+      controls: { can_change_project: true, can_browse_directories: true },
+    };
+    const loadCatalog = vi.fn().mockResolvedValue(catalogPayload);
+    const catalogA = getClientWorkspaceCatalogResource(clientA);
+    await catalogA.load(loadCatalog);
+    await catalogA.load(loadCatalog);
+    expect(loadCatalog).toHaveBeenCalledTimes(1);
+
+    updateClientWorkspaceFavorites(clientA, [{ name: "alpha", path: "/srv/alpha" }]);
+    expect(catalogA.peek()?.favorite_projects).toEqual([{ name: "alpha", path: "/srv/alpha" }]);
+
+    invalidateClientCaches(clientA);
+    expect(dirA.peek("/srv/workspace", "", false, true)).toBeUndefined();
+    expect(catalogA.peek()?.favorite_projects).toEqual([{ name: "alpha", path: "/srv/alpha" }]);
+    expect(catalogA.isFresh()).toBe(false);
+    await catalogA.load(loadCatalog);
+    expect(loadCatalog).toHaveBeenCalledTimes(2);
   });
 });

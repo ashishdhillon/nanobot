@@ -2,8 +2,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteInstances } from "@/components/remote/RemoteInstances";
+import { clearSSHDiscoveryCache } from "@/components/remote/SSHHostPicker";
 import { useRemoteConnections } from "@/components/remote/remote-context";
 import { LazyRemoteConnectionsPage } from "@/components/remote/LazyRemoteConnectionsPage";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { PairingCodePopup } from "@/components/pairing/PairingCodePopup";
 import { ToastProvider } from "@/components/ui/toast";
 import { WorkspaceTopBar } from "@/components/session/WorkspaceTopBar";
@@ -59,6 +61,7 @@ const view = (initialRemote = false) => render(<RemoteInstances><LocalShell init
 async function resetScenario() {
   cleanup();
   clearPairReturn();
+  clearSSHDiscoveryCache(mocks.client);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
@@ -1380,6 +1383,37 @@ describe("remote instance UX", () => {
     await screen.findByRole("alert");
     expect(screen.getByRole("button", { name: "Use team" })).toBeVisible();
     expect(screen.getByRole("textbox", { name: "SSH address" })).toBeVisible();
+
+    // Cached SSH discovery survives closing/reopening the dialog within TTL; explicit Refresh and client invalidation bypass TTL.
+    await resetScenario();
+    mocks.discover
+      .mockResolvedValueOnce({ hosts: [{ host: "cached-box", source: "/home/test/.ssh/config", ssh_config: "" }], files: ["/home/test/.ssh/config"], incomplete: false })
+      .mockResolvedValueOnce({ hosts: [{ host: "refreshed-box", source: "/home/test/.ssh/config", ssh_config: "" }], files: ["/home/test/.ssh/config"], incomplete: false })
+      .mockResolvedValueOnce({ hosts: [{ host: "reconnected-box", source: "/home/test/.ssh/config", ssh_config: "" }], files: ["/home/test/.ssh/config"], incomplete: false });
+    view(); await openDirectory();
+    fireEvent.click(screen.getByRole("button", { name: "Connect to remote nanobot" }));
+    chooseExistingSSH();
+    await screen.findByRole("button", { name: "Use cached-box" });
+    expect(mocks.discover).toHaveBeenCalledTimes(1);
+
+    // Close and reopen Add server -> Use SSH: instant cached host, zero second discover call
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Use cached-box" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Connect to remote nanobot" }));
+    chooseExistingSSH();
+    expect(screen.getByRole("button", { name: "Use cached-box" })).toBeVisible();
+    expect(mocks.discover).toHaveBeenCalledTimes(1);
+
+    // Explicit Refresh forces a new discover call
+    fireEvent.click(screen.getByRole("button", { name: "Refresh SSH hosts" }));
+    await screen.findByRole("button", { name: "Use refreshed-box" });
+    expect(mocks.discover).toHaveBeenCalledTimes(2);
+
+    // Client invalidation (onReady) keeps current hosts visible while revalidating
+    act(() => invalidateClientCaches(mocks.client));
+    expect(screen.getByRole("button", { name: "Use refreshed-box" })).toBeVisible();
+    await screen.findByRole("button", { name: "Use reconnected-box" });
+    expect(mocks.discover).toHaveBeenCalledTimes(3);
   });
 
   it("tolerates transient health failures, rechecks on wake and network recovery, and coalesces concurrent wake signals", async () => {

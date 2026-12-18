@@ -1,6 +1,8 @@
 import { createContext, useContext, type ReactNode } from "react";
 
-export type FilePreviewAvailabilityResolver = (path: string) => Promise<boolean>;
+export type FilePreviewAvailabilityResolver = ((path: string) => Promise<boolean>) & {
+  peek?: (path: string) => boolean | undefined;
+};
 
 const FilePreviewAvailabilityContext = createContext<
   FilePreviewAvailabilityResolver | undefined

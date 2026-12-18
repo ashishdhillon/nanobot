@@ -3,8 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { WorkspaceProjectPicker } from "@/components/thread/WorkspaceControls";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
+import { NanobotClient } from "@/lib/nanobot-client";
 import type { WorkspaceDirectoriesPayload, WorkspacesPayload } from "@/lib/types";
 import { workspaceBreadcrumbs, type BrowseWorkspaceDirectories } from "@/lib/workspace";
+import { ClientProvider } from "@/providers/ClientProvider";
 
 const scope = { project_path: "/srv/workspace", access_mode: "restricted" as const };
 const catalog: WorkspacesPayload = {
@@ -950,5 +953,60 @@ describe("Workspace project picker", () => {
     fireEvent.keyDown(editor, { key: "Enter", keyCode: 229 });
     expect(onChange).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("retains client-scoped workspace catalog and directory cache across close/reopen and remounts, writes through favorites, and revalidates on client invalidation", async () => {
+    const user = userEvent.setup();
+    const client = new NanobotClient({ url: "ws://localhost:8765", reconnect: false });
+    const catalogWithFavorites: WorkspacesPayload = {
+      ...catalog,
+      controls: { ...catalog.controls, can_manage_favorites: true },
+      locations: { home: "/home/dev", desktop: "/home/dev/Desktop", drives: [] },
+    };
+    const onLoadProjects = vi.fn()
+      .mockResolvedValueOnce(catalogWithFavorites)
+      .mockResolvedValueOnce({ ...catalogWithFavorites, recent_projects: [{ name: "gamma", path: "/srv/gamma" }] });
+    const onBrowse = vi.fn().mockResolvedValue(directory);
+    const onFavorite = vi.fn().mockResolvedValue([{ name: "beta", path: "/srv/beta" }]);
+
+    const renderPicker = () => render(
+      <ClientProvider client={client} token="tok">
+        <WorkspaceProjectPicker
+          scope={scope}
+          defaultScope={scope}
+          controls={catalogWithFavorites.controls}
+          onLoadProjects={onLoadProjects}
+          onBrowseDirectories={onBrowse}
+          onFavoriteProject={onFavorite}
+          onChange={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const first = renderPicker();
+    await user.click(screen.getByRole("button", { name: "Switch directory" }));
+    expect(await screen.findByRole("button", { name: "/srv/beta" })).toBeVisible();
+    expect(await screen.findByRole("option", { name: "/srv/workspace/alpha" })).toBeVisible();
+    expect(onLoadProjects).toHaveBeenCalledTimes(1);
+    expect(onBrowse).toHaveBeenCalledTimes(1);
+
+    // Pin a favorite -> writes through into client-scoped catalog
+    await user.click(await screen.findByRole("button", { name: "Pin beta" }));
+    await screen.findByRole("button", { name: "Unpin beta" });
+
+    // Unmount and remount on the same client: instant favorites + directory, zero refetches
+    first.unmount();
+    renderPicker();
+    await user.click(screen.getByRole("button", { name: "Switch directory" }));
+    expect(screen.getByRole("button", { name: "Unpin beta" })).toBeVisible();
+    expect(screen.getByRole("option", { name: "/srv/workspace/alpha" })).toBeVisible();
+    expect(onLoadProjects).toHaveBeenCalledTimes(1);
+    expect(onBrowse).toHaveBeenCalledTimes(1);
+
+    // Invalidate client caches -> keeps sidebar visible while revalidating catalog
+    act(() => invalidateClientCaches(client));
+    expect(screen.getByRole("button", { name: "Unpin beta" })).toBeVisible();
+    await waitFor(() => expect(onLoadProjects).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("button", { name: "/srv/gamma" })).toBeVisible();
   });
 });

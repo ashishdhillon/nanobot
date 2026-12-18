@@ -24,7 +24,7 @@ import {
   WorkspaceIcon,
 } from "@/icons";
 import type { HTMLAttributes, ReactElement, RefObject } from "react";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { ToggleButton } from "@/components/ui/toggle-button";
 import { Button } from "@/components/ui/button";
@@ -34,8 +34,14 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogTrigger, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { SidebarSelectionHighlight, SIDEBAR_SELECTION_ITEM_CLASS } from "@/components/SidebarSelectionHighlight";
+import { createSwrResource, type SwrResource } from "@/lib/client-swr-cache";
 import type { WorkspaceScopePayload, ProjectDirectory, WorkspaceDirectoriesPayload, WorkspacesPayload } from "@/lib/types";
-import { createWorkspaceDirectoryCache } from "@/lib/workspace-directory-cache";
+import {
+  createWorkspaceDirectoryCache,
+  getClientWorkspaceCatalogResource,
+  getClientWorkspaceDirectoryCache,
+} from "@/lib/workspace-directory-cache";
+import { useOptionalClient } from "@/providers/ClientProvider";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { useOverlayEscapeFocus } from "@/hooks/useOverlayEscapeFocus";
 import { Scrollbar } from "@/components/ui/scrollbar";
@@ -231,7 +237,20 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
   const basePath = currentVisit.path ?? "";
   const filterQuery = currentVisit.filter;
   const compact = useMediaQuery("(max-width: 639px)");
-  const [catalog, setCatalog] = useState<WorkspacesPayload | null>(null);
+  const clientContext = useOptionalClient();
+  const fallbackCatalogRef = useRef<SwrResource<WorkspacesPayload> | null>(null);
+  if (!fallbackCatalogRef.current) {
+    fallbackCatalogRef.current = createSwrResource<WorkspacesPayload>({ ttlMs: 30_000 });
+  }
+  const catalogResource = clientContext
+    ? getClientWorkspaceCatalogResource(clientContext.client)
+    : fallbackCatalogRef.current;
+  const catalogSnapshot = useSyncExternalStore(
+    catalogResource.subscribe,
+    catalogResource.getSnapshot,
+    catalogResource.getSnapshot,
+  );
+  const catalog = catalogSnapshot.data ?? null;
   const [directory, setDirectory] = useState<WorkspaceDirectoriesPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
@@ -281,7 +300,13 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
   const projectLabel = displayedScope ? displayedScope.project_name || projectNameFromPath(displayedScope.project_path) : "";
   const visible = !!defaultScope && !!onChange && controls?.can_change_project !== false;
   const canBrowse = controls?.can_browse_directories === true && !!onBrowseDirectories;
-  const directoryCache = useMemo(() => onBrowseDirectories ? createWorkspaceDirectoryCache(onBrowseDirectories) : null, [onBrowseDirectories]);
+  const localDirectoryCache = useMemo(
+    () => (!clientContext && onBrowseDirectories ? createWorkspaceDirectoryCache(onBrowseDirectories) : null),
+    [clientContext, onBrowseDirectories],
+  );
+  const directoryCache = clientContext && onBrowseDirectories
+    ? getClientWorkspaceDirectoryCache(clientContext.client, onBrowseDirectories)
+    : localDirectoryCache;
   const previousColumns = useMemo<PickerColumn[]>(() => currentVisit.ancestors.map(ancestor => {
     const listing = directoryCache?.peek(ancestor.path, "", showHidden, true)
       ?? (ancestorData.hidden === showHidden ? ancestorData.listings.find(listing => sameWorkspacePath(listing.path, ancestor.path)) : undefined);
@@ -311,7 +336,7 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
     setEditingPath(false);
     setShowLocations(false);
     setHoveredLocation(null);
-    setDirectory(null);
+    setDirectory(canBrowse && initialPath ? directoryCache?.peek(initialPath, "", showHidden, true) ?? null : null);
     setActiveIndex(0);
     setPathError(null);
   }, [scope?.project_path, defaultScope?.project_path, open, canBrowse]);
@@ -319,10 +344,11 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
   useEffect(() => {
     if (!open || !onLoadProjects) return;
     let active = true;
-    setCatalog(null);
-    onLoadProjects().then(payload => { if (active) setCatalog(payload); }).catch((err: Error) => { if (active) setPathError(err.message); });
+    catalogResource.load(() => onLoadProjects()).catch((err: Error) => {
+      if (active) setPathError(err.message);
+    });
     return () => { active = false; };
-  }, [onLoadProjects, open]);
+  }, [catalogResource, catalogSnapshot.invalidation, onLoadProjects, open]);
 
   useEffect(() => {
     if (!open || !canBrowse || !directoryCache) return;
@@ -509,8 +535,11 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
 
   const confirmedFavorites = catalog?.favorite_projects ?? [];
   const favorites = !pendingFavorite || pendingFavorite.session !== pickerSession.current ? confirmedFavorites
-    : pendingFavorite.pinned ? [...confirmedFavorites, { path: pendingFavorite.path, name: projectNameFromPath(pendingFavorite.path) }]
-    : confirmedFavorites.filter(item => !sameWorkspacePath(item.path, pendingFavorite.path));
+    : pendingFavorite.pinned
+      ? (confirmedFavorites.some(item => sameWorkspacePath(item.path, pendingFavorite.path))
+        ? confirmedFavorites
+        : [...confirmedFavorites, { path: pendingFavorite.path, name: projectNameFromPath(pendingFavorite.path) }])
+      : confirmedFavorites.filter(item => !sameWorkspacePath(item.path, pendingFavorite.path));
   const canFavorite = catalog?.controls.can_manage_favorites === true && !!onFavoriteProject;
   const isFavorite = (path: string) => favorites.some(item => sameWorkspacePath(item.path, path));
   function favoriteButton(path: string) {
@@ -525,7 +554,10 @@ export function WorkspaceProjectPicker({ disabled, scope, defaultScope, controls
     setPendingFavorite({ session, path, pinned }); setPathError(null);
     try {
       const favorites = await onFavoriteProject(path, pinned);
-      if (session === pickerSession.current) setCatalog(current => current ? { ...current, favorite_projects: favorites } : current);
+      const current = catalogResource.peek();
+      if (current) {
+        catalogResource.set({ ...current, favorite_projects: favorites });
+      }
     } catch (err) {
       if (session === pickerSession.current) setPathError((err as Error).message);
     } finally { setPendingFavorite(null); }

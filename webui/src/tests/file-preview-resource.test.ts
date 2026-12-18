@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createFilePreviewResource } from "@/lib/file-preview-resource";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
+import {
+  createFilePreviewResource,
+  deleteClientSessionFilePreviews,
+  getClientFilePreviewResource,
+} from "@/lib/file-preview-resource";
 import type { FilePreviewPayload } from "@/lib/types";
 
 const payload: FilePreviewPayload = { path: "notes.txt", display_path: "notes.txt", project_path: "/workspace", size: 3, content: "One", language: "text", truncated: false };
@@ -67,5 +72,37 @@ describe("session-scoped file previews", () => {
     expect(first.peek("notes.txt")).toBe(payload);
     expect(writes).not.toHaveBeenCalled();
     writes.mockRestore();
+  });
+
+  it("retains session file previews in a client-scoped registry across switches and clears on invalidation", async () => {
+    const clientA = {};
+    const clientB = {};
+    const fetchA = vi.fn().mockResolvedValue(payload);
+    const fetchA2 = vi.fn().mockResolvedValue({ ...payload, content: "Updated" });
+
+    const sessionA = getClientFilePreviewResource(clientA, "websocket:a", fetchA);
+    await sessionA.load("notes.txt");
+    expect(fetchA).toHaveBeenCalledTimes(1);
+
+    // Revisiting session A with a new loader closure reuses the same cached resource within 5s fresh window
+    const sessionARevisit = getClientFilePreviewResource(clientA, "websocket:a", fetchA2);
+    expect(sessionARevisit).toBe(sessionA);
+    expect(sessionARevisit.peek("notes.txt")).toBe(payload);
+    expect(await sessionARevisit.load("notes.txt")).toBe(payload);
+    expect(fetchA2).not.toHaveBeenCalled();
+
+    // Isolated across sessions and clients
+    expect(getClientFilePreviewResource(clientA, "websocket:b", fetchA2).peek("notes.txt")).toBeUndefined();
+    expect(getClientFilePreviewResource(clientB, "websocket:a", fetchA2).peek("notes.txt")).toBeUndefined();
+
+    // Explicit session deletion drops only that session
+    deleteClientSessionFilePreviews(clientA, "websocket:a");
+    expect(getClientFilePreviewResource(clientA, "websocket:a", fetchA2).peek("notes.txt")).toBeUndefined();
+
+    // Client invalidation (onReady) clears all sessions on that client
+    await getClientFilePreviewResource(clientA, "websocket:a", fetchA2).load("notes.txt");
+    expect(getClientFilePreviewResource(clientA, "websocket:a", fetchA2).peek("notes.txt")?.kind).not.toBe("image");
+    invalidateClientCaches(clientA);
+    expect(getClientFilePreviewResource(clientA, "websocket:a", fetchA2).peek("notes.txt")).toBeUndefined();
   });
 });

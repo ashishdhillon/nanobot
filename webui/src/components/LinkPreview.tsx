@@ -144,12 +144,26 @@ function PreviewCard({ data }: { data: LinkPreviewData }) {
 
 function PreviewTrigger({ href, children, load }: { href: string; children: ReactElement; load: LoadPreview }) {
   const [open, setOpen] = useState(false);
-  const [result, setResult] = useState<{ load: LoadPreview; data: LinkPreviewData | null } | null>(null);
-  const data = result?.load === load ? result.data : undefined;
+  const [result, setResult] = useState<{ load: LoadPreview; href: string; data: LinkPreviewData | null } | null>(null);
+  const peeked = open ? load.peek?.(href) : undefined;
+  const data = result && result.load === load && result.href === href
+    ? result.data
+    : peeked;
   useEffect(() => {
     if (!open) return;
+    const cached = load.peek?.(href);
+    if (cached !== undefined) {
+      setResult((prev) => (
+        prev && prev.load === load && prev.href === href && prev.data === cached
+          ? prev
+          : { load, href, data: cached }
+      ));
+      return;
+    }
     let active = true;
-    void load(href).then(data => { if (active) setResult({ load, data }); });
+    void load(href).then(nextData => {
+      if (active) setResult({ load, href, data: nextData });
+    });
     return () => { active = false; };
   }, [open, load, href]);
 
@@ -158,7 +172,19 @@ function PreviewTrigger({ href, children, load }: { href: string; children: Reac
   const host = safeHost(href);
 
   return (
-    <Tooltip open={open} onOpenChange={next => { setResult(null); setOpen(next); }} disableHoverableContent={!visible}>
+    <Tooltip
+      open={open}
+      onOpenChange={(next) => {
+        if (next) {
+          const cached = load.peek?.(href);
+          setResult(cached !== undefined ? { load, href, data: cached } : null);
+        } else {
+          setResult(null);
+        }
+        setOpen(next);
+      }}
+      disableHoverableContent={!visible}
+    >
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       <TooltipContent
         side="top"

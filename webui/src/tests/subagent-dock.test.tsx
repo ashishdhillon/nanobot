@@ -11,6 +11,7 @@ import { SubagentTasksProvider } from "@/components/thread/SubagentTasks";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ToastProvider, ThreadToastViewport } from "@/components/ui/toast";
 import { ThreadVisibilityContext } from "@/hooks/useThreadVisibility";
+import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { DEFAULT_LOCAL_PREFS, LOCAL_PREFS_STORAGE_KEY, writeLocalPreferences } from "@/lib/local-preferences";
 import { resolveParentSession } from "@/lib/subagent-tasks";
 import { createSubagentTaskStore } from "@/lib/subagent-task-store";
@@ -79,17 +80,18 @@ describe("SubagentTaskDock and SubagentTasksProvider", () => {
       return () => { statusListeners.delete(fn); };
     },
   };
-  const client = {
+  const makeClient = () => ({
     ...host,
     subagentTasks: createSubagentTaskStore(host),
     threadCache: new WebuiThreadCache(),
-  };
+  });
+  let client = makeClient();
 
   beforeEach(() => {
     sessionListeners.clear();
     statusListeners.clear();
     requestMutation.mockReset();
-    client.subagentTasks = createSubagentTaskStore(host);
+    client = makeClient();
     vi.stubGlobal("fetch", vi.fn());
   });
 
@@ -731,5 +733,149 @@ describe("SubagentTaskDock and SubagentTasksProvider", () => {
     expect(container.querySelector(".activity-shell")).toHaveAttribute("data-state", "error");
     expect(screen.getByTestId("activity-subagent-status")).toHaveTextContent("Review needed: 1");
     expect(screen.getByText("2 subtasks")).toBeInTheDocument();
+  });
+
+  it("caches completed subagent threads and expanded trace details across drawer close/reopen, sends If-None-Match on revalidation, and invalidates on updates", async () => {
+    const user = userEvent.setup();
+    const traceMessageId = "history-0123456789abcdef0123";
+    const traceRef = `1.${traceMessageId}`;
+    let currentTask = makeTask({
+      task_id: "task-cache-1",
+      state: "done",
+      revision: 3,
+      completed_at: 120,
+      result: "All checks passed",
+    });
+    const threadPayload = {
+      schemaVersion: 3,
+      sessionKey: "websocket:task-cache-1",
+      projection: "events",
+      revision: "rev-sub-1",
+      events: [
+        { event: "user_message", chat_id: "task-cache-1", turn_id: "subagent:task-cache-1", turn_phase: "user", text: "Audit config", starts_turn: true, projection_id: "u1", created_at_ms: 100_000 },
+        {
+          event: "message",
+          chat_id: "task-cache-1",
+          turn_id: "subagent:task-cache-1",
+          turn_phase: "activity",
+          kind: "progress",
+          text: "",
+          projection_id: "p1",
+          trace_detail: { ref: traceRef, bytes: 120, traceCount: 1 },
+          created_at_ms: 100_500,
+        },
+        { event: "message", chat_id: "task-cache-1", turn_id: "subagent:task-cache-1", turn_phase: "answer", text: "Completed subagent transcript", projection_id: "a1", created_at_ms: 101_000 },
+      ],
+      page: { has_more_before: false, user_message_offset: 0 },
+    };
+
+    const threadCalls: RequestInit[] = [];
+    let detailFetches = 0;
+    let nextThreadStatus = 200;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/subagents")) return jsonResponse({ tasks: [currentTask] });
+      if (url.endsWith("/subagents/task-cache-1/webui-thread")) {
+        threadCalls.push(init ?? {});
+        if (nextThreadStatus === 304) return new Response(null, { status: 304 });
+        return jsonResponse(threadPayload);
+      }
+      if (url.includes(`/subagents/task-cache-1/webui-thread/trace-detail?ref=${encodeURIComponent(traceRef)}`)) {
+        detailFetches += 1;
+        return jsonResponse({
+          message_id: traceMessageId,
+          events: [{
+            chat_id: "task-cache-1",
+            turn_id: "subagent:task-cache-1",
+            event: "message",
+            turn_phase: "activity",
+            kind: "progress",
+            text: 'grep({"pattern":"CachedTraceMarker"})',
+            created_at_ms: 100_500,
+          }],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const events: ToolProgressEvent[] = [{
+      call_id: "call-sub-cache",
+      name: "subagent",
+      arguments: { action: "create", label: "Audit config", task: "Audit config" },
+      phase: "end",
+      result: "Started subagent (id: task-cache-1)",
+    }];
+
+    render(
+      <TooltipProvider>
+        <ToastProvider scopeKey="websocket:parent-1">
+          <ThreadToastViewport />
+          <ThreadVisibilityContext.Provider value={true}>
+            <SubagentTasksProvider
+              client={client}
+              sessionKey="websocket:parent-1"
+              token="tok"
+              enabled={true}
+              historyEnabled={true}
+              forceDrawer={true}
+            >
+              <AgentActivityCluster
+                messages={[{
+                  id: "t-parent-sub-cache",
+                  role: "tool",
+                  kind: "trace",
+                  content: formatToolCallTrace(events[0])!,
+                  traces: [formatToolCallTrace(events[0])!],
+                  toolEvents: events,
+                  createdAt: 1000,
+                }]}
+                isTurnStreaming={false}
+                hasBodyBelow
+                expanded
+                onExpandedChange={() => {}}
+              />
+            </SubagentTasksProvider>
+          </ThreadVisibilityContext.Provider>
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    const triggerBtn = await screen.findByRole("button", { name: /Audit config/ });
+    await user.click(triggerBtn);
+    expect(await screen.findByText("Completed subagent transcript")).toBeInTheDocument();
+    expect(threadCalls).toHaveLength(1);
+
+    // Expand deferred trace detail inside the subagent drawer
+    const panel = await screen.findByRole("dialog", { name: "Audit config" });
+    await user.click(within(panel).getByRole("button", { name: /^Worked/ }));
+    await waitFor(() => expect(within(panel).getByText(/CachedTraceMarker/)).toBeInTheDocument());
+    expect(detailFetches).toBe(1);
+
+    // Close and reopen drawer: instant transcript + trace detail, zero second thread fetch, zero second trace-detail fetch
+    await user.click(within(panel).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Audit config" })).not.toBeInTheDocument());
+    await user.click(triggerBtn);
+    const reopened = await screen.findByRole("dialog", { name: "Audit config" });
+    expect(within(reopened).getByText("Completed subagent transcript")).toBeInTheDocument();
+    await user.click(within(reopened).getByRole("button", { name: /^Worked/ }));
+    expect(within(reopened).getByText(/CachedTraceMarker/)).toBeInTheDocument();
+    expect(threadCalls).toHaveLength(1);
+    expect(detailFetches).toBe(1);
+
+    // Client invalidation (onReady): keeps transcript visible while sending conditional If-None-Match and reuses 304
+    nextThreadStatus = 304;
+    act(() => invalidateClientCaches(client));
+    expect(within(reopened).getByText("Completed subagent transcript")).toBeInTheDocument();
+    await waitFor(() => expect(threadCalls).toHaveLength(2));
+    expect((threadCalls[1].headers as Record<string, string>)["If-None-Match"]).toBe('"rev-sub-1"');
+    expect(within(reopened).getByText("Completed subagent transcript")).toBeInTheDocument();
+
+    // session_update("subagents") with bumped task.revision triggers conditional revalidation
+    currentTask = { ...currentTask, revision: 4 };
+    act(() => {
+      for (const listener of sessionListeners) listener("parent-1", "subagents");
+    });
+    await waitFor(() => expect(threadCalls).toHaveLength(3));
+    expect((threadCalls[2].headers as Record<string, string>)["If-None-Match"]).toBe('"rev-sub-1"');
   });
 });

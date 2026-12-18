@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type HTMLAttributes } from "react";
 import { File, FileArchive, FileAudio, FileChartColumn, FileCode2, FileImage, FileJson2, FileSpreadsheet, FileText, FileVideo2, type IconComponent } from "@/icons";
 import { useTranslation } from "react-i18next";
-import { FileActions, useFilePreviewLoader } from "@/components/FileActions";
+import { FileActions, useFilePreviewLoader, useFilePreviewPeek } from "@/components/FileActions";
 import { inferMediaKind } from "@/lib/media";
 
 import {
@@ -189,17 +189,22 @@ function StartTruncatedText({ children, className, ...props }: HTMLAttributes<HT
 function FileImageQuickLook({ path }: { path: string }) {
   const { t } = useTranslation();
   const load = useFilePreviewLoader();
-  const [result, setResult] = useState<{ load: typeof load; source: string | null }>();
-  const [loadedSource, setLoadedSource] = useState<string | null>(null);
-  const source = result?.load === load ? result?.source : undefined;
+  const peek = useFilePreviewPeek();
+  const cachedPayload = peek?.(path);
+  const cachedSource = cachedPayload?.kind === "image" ? cachedPayload.data_url : undefined;
+  const [result, setResult] = useState<{ load: typeof load; source: string | null } | undefined>(() =>
+    cachedSource !== undefined ? { load, source: cachedSource } : undefined,
+  );
+  const [loadedSource, setLoadedSource] = useState<string | null>(() => cachedSource ?? null);
+  const source = result && result.load === load ? result.source : cachedSource;
   const loaded = Boolean(source && loadedSource === source);
   useEffect(() => {
     let cancelled = false;
     void load?.(path).then((payload) => {
       if (!cancelled) setResult({ load, source: payload.kind === "image" ? payload.data_url : null });
-    }).catch(() => { if (!cancelled) setResult({ load, source: null }); });
+    }).catch(() => { if (!cancelled && cachedSource === undefined) setResult({ load, source: null }); });
     return () => { cancelled = true; };
-  }, [path, load]);
+  }, [path, load, cachedSource]);
   if (!load || source === null) return <span className="block px-1 py-1 text-xs text-muted-foreground">
     {t("filePreview.failed", { defaultValue: "Could not preview this file." })}
   </span>;

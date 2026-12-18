@@ -37,6 +37,10 @@ import {
   type SubagentTasksContextValue,
 } from "@/components/thread/subagent-tasks-context";
 import { SubagentThread } from "@/components/thread/SubagentThread";
+import {
+  invalidateSubagentThread,
+  invalidateSubagentThreadsForSession,
+} from "@/components/thread/useSubagentThread";
 import { ThreadComposer } from "@/components/thread/ThreadComposer";
 import { ComposerActionIcon } from "@/components/thread/ComposerActionIcon";
 import { useToast } from "@/components/ui/toast";
@@ -74,7 +78,8 @@ export interface SubagentComposerSlotProps {
 }
 
 interface SubagentTasksProviderProps {
-  client: Pick<NanobotClient, "requestMutation" | "subagentTasks" | "threadCache">;
+  client: Pick<NanobotClient, "requestMutation" | "subagentTasks" | "threadCache">
+    & Partial<Pick<NanobotClient, "onSessionUpdate">>;
   sessionKey: string | null;
   token: string;
   enabled: boolean;
@@ -203,6 +208,17 @@ function useSubagentTasksController({
     view.setReady(available && pageVisible && Boolean(sessionKey) && Boolean(token) && windowReady);
   }, [view, available, pageVisible, sessionKey, token, windowReady]);
 
+  useEffect(() => {
+    if (!sessionKey || !client.onSessionUpdate) return;
+    const chatId = sessionKey.startsWith("websocket:") ? sessionKey.slice("websocket:".length) : null;
+    if (!chatId) return;
+    return client.onSessionUpdate((updatedChatId, scope) => {
+      if (updatedChatId === chatId && (scope === "subagents" || scope === "history_invalidated")) {
+        invalidateSubagentThreadsForSession(client, sessionKey);
+      }
+    });
+  }, [client, sessionKey]);
+
   const stop = useCallback(async (task: SubagentTaskSnapshot) => {
     if (!sessionKey || task.promoted) return;
     const generation = scopeGeneration.current;
@@ -313,6 +329,7 @@ function useSubagentTasksController({
       let targetSessionKey = task.session_key;
       if (!task.promoted) {
         const promoted = await promoteSubagentTask(client, sessionKey, task.task_id);
+        invalidateSubagentThread(client, sessionKey, task.task_id);
         if (!mounted.current || generation !== scopeGeneration.current) return false;
         view.observe(promoted.task);
         targetSessionKey = promoted.session_key;
@@ -406,6 +423,7 @@ function useSubagentTasksController({
             ) : null}
             <SubagentThread
               key={`${sessionKey}:${displayTask.task_id}`}
+              client={client}
               token={token}
               sessionKey={sessionKey}
               task={displayTask}

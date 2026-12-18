@@ -6,6 +6,7 @@ import { useSubagentThread } from "@/components/thread/useSubagentThread";
 import type { CliAppInfo, McpPresetInfo, SubagentTaskSnapshot, WebuiThreadPersistedPayload } from "@/lib/types";
 
 interface SubagentThreadProps {
+  client?: object;
   token: string;
   sessionKey: string;
   task: SubagentTaskSnapshot;
@@ -18,6 +19,7 @@ interface SubagentThreadProps {
 }
 
 export function SubagentThread({
+  client,
   token,
   sessionKey,
   task,
@@ -29,6 +31,7 @@ export function SubagentThread({
   onThreadPayload,
 }: SubagentThreadProps) {
   const { messages, loading, error, activeTurnId, retry, thread, loadTraceDetails } = useSubagentThread({
+    client,
     token,
     sessionKey,
     task,

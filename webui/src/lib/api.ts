@@ -11,7 +11,7 @@ export {
 export * from "./endpoints/previews";
 export {
   fetchSessionAutomations, fetchAutomations, fetchSessionAutomationCounts,
-  AUTOMATION_BINDINGS_CHANGED, fetchAutomationChats, changeAutomationChat,
+  AUTOMATION_BINDINGS_CHANGED, AUTOMATIONS_CHANGED, fetchAutomationChats, changeAutomationChat,
   fetchAutomationRunResult, runAutomationAction, updateAutomation,
 } from "./endpoints/automations";
 export * from "./endpoints/skills";
