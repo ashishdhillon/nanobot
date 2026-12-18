@@ -137,5 +137,17 @@ describe("tools catalog cache", () => {
     await rotated.loadCliApps();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(vi.mocked(fetch).mock.calls[1][1]?.headers).toEqual({ Authorization: "Bearer tok-2" });
+
+    // A catalog seeded via a matching string token is shared when upgraded to a lazy getToken caller.
+    const sharedClient = {};
+    const seeded = getToolsCatalog(sharedClient, "seed-tok");
+    seeded.setCliApps(cli);
+    let sharedTok = "seed-tok";
+    const upgraded = getToolsCatalog(sharedClient, () => sharedTok);
+    expect(upgraded).toBe(seeded);
+    expect(upgraded.getSnapshot().cliApps).toEqual(cli);
+    sharedTok = "rotated-tok";
+    expect(getToolsCatalog(sharedClient, () => sharedTok)).toBe(seeded);
+    expect(getToolsCatalog(sharedClient, "rotated-tok")).toBe(seeded);
   });
 });

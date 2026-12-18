@@ -104,7 +104,7 @@ export function useThreadMentionCatalogs() {
   const { client, token, getToken } = useClient();
   const [mentionCatalogRequestCount, setMentionCatalogRequestCount] = useState(0);
   const requestMentionCatalogs = useCallback(() => setMentionCatalogRequestCount((count) => count + 1), []);
-  const toolsCatalog = getToolsCatalog(client, token);
+  const toolsCatalog = getToolsCatalog(client, getToken ?? token);
   const cliApps = useInstalledCliApps(client, toolsCatalog, mentionCatalogRequestCount, getToken);
   const mcpPayload = useMcpPresetCatalog(toolsCatalog, mentionCatalogRequestCount, true);
   const mcpPresets = useMemo(() => mcpPayload ? installedMcpPresetsFromPayload(mcpPayload) : [], [mcpPayload]);

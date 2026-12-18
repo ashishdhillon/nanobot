@@ -7,7 +7,8 @@ export const TOOLS_CATALOG_TTL_MS = 30_000;
 type TokenSource = string | (() => string);
 const readToken = (source: TokenSource): string => (typeof source === "function" ? source() : source);
 
-function createToolsCatalog(tokenSource: TokenSource) {
+function createToolsCatalog(initialTokenSource: TokenSource) {
+  let tokenSource = initialTokenSource;
   let snapshot: { cliApps: CliAppsPayload | null; mcpPresets: McpPresetsPayload | null; invalidation: number } = {
     cliApps: null, mcpPresets: null, invalidation: 0,
   };
@@ -103,6 +104,10 @@ function createToolsCatalog(tokenSource: TokenSource) {
       }
       return loadMcpPresets();
     },
+    /** @internal */
+    _readToken: () => readToken(tokenSource),
+    /** @internal */
+    _setTokenSource: (next: TokenSource) => { tokenSource = next; },
   };
 }
 
@@ -110,15 +115,30 @@ function createToolsCatalog(tokenSource: TokenSource) {
 // superseded clients and credentials never persist in browser storage.
 // Callers passing a lazy `getToken` callback survive routine pre-expiry token
 // renewal on the same client; string callers retain strict per-token isolation.
-const catalogs = new WeakMap<object, { token: string | null; catalog: ToolsCatalog }>();
+const catalogs = new WeakMap<object, { pinnedToken: string | null; catalog: ToolsCatalog }>();
 export type ToolsCatalog = ReturnType<typeof createToolsCatalog>;
 
 export function getToolsCatalog(client: object, token: TokenSource): ToolsCatalog {
   const existing = catalogs.get(client);
-  const pinnedToken = typeof token === "string" ? token : null;
-  if (existing && existing.token === pinnedToken) return existing.catalog;
+  if (typeof token === "function") {
+    if (existing && (existing.pinnedToken === null || existing.pinnedToken === token())) {
+      existing.pinnedToken = null;
+      existing.catalog._setTokenSource(token);
+      return existing.catalog;
+    }
+    const catalog = createToolsCatalog(token);
+    catalogs.set(client, { pinnedToken: null, catalog });
+    return catalog;
+  }
+  if (
+    existing
+    && (existing.pinnedToken === token
+      || (existing.pinnedToken === null && existing.catalog._readToken() === token))
+  ) {
+    return existing.catalog;
+  }
   const catalog = createToolsCatalog(token);
-  catalogs.set(client, { token: pinnedToken, catalog });
+  catalogs.set(client, { pinnedToken: token, catalog });
   return catalog;
 }
 
