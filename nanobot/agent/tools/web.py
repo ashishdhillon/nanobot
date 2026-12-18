@@ -45,8 +45,8 @@ _BOCHA_SEARCH_API_URL = "https://api.bochaai.com/v1/web-search"
 _KEENABLE_SEARCH_API_URL = "https://api.keenable.ai/v1/search"
 _ANYSEARCH_SEARCH_API_URL = "https://api.anysearch.com/v1/search"
 _DEEPSEEK_SEARCH_API_URL = "https://api.deepseek.com/v1/tools/search"
-# The Search API accepts 1-128 Unicode characters per query and 1-50 results.
-_DEEPSEEK_MAX_QUERY_CHARS = 128
+# The Search API accepts 1-10,000 Unicode characters per query and 1-50 results.
+_DEEPSEEK_MAX_QUERY_CHARS = 10_000
 _DEEPSEEK_MAX_RESULTS = 50
 # `summary` is documented at 600-800 characters but real responses have been
 # observed near 4,500, so each result is capped like Exa/Jina's content cap.

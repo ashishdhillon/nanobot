@@ -553,12 +553,11 @@ async def test_deepseek_search_request_and_formatting(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_deepseek_query_validation_and_count_clamping(monkeypatch):
-    # Overlong queries (>128 Unicode code points) rejected without network
+    # Overlong queries (>10,000 Unicode code points) rejected without network
     long_queries = [
-        "搜" * 129,
-        "🙂" * 129,
-        "DeepSeek Flash API vision reasoning tool calling context window input output "
-        "limits documentation and release notes October 2026 -site:example.com",
+        "搜" * 10_001,
+        "🙂" * 10_001,
+        "a" * 10_001,
     ]
     with monkeypatch.context() as mp:
         async def unexpected_post(*args, **kwargs):
@@ -569,7 +568,7 @@ async def test_deepseek_query_validation_and_count_clamping(monkeypatch):
         for query in long_queries:
             result = await tool.execute(query=query)
             assert is_tool_error_result(result), f"len={len(query)}"
-            assert "128 Unicode characters" in result
+            assert "10000 Unicode characters" in result
             assert "Shorten" in result
 
         # Blank query rejected without network
@@ -577,7 +576,7 @@ async def test_deepseek_query_validation_and_count_clamping(monkeypatch):
         assert "non-blank query" in blank_result
         assert is_tool_error_result(blank_result)
 
-    # Queries at exact 128 Unicode limit and padded queries are trimmed & preserved
+    # Queries over 128 and up to exact 10,000 Unicode limit are trimmed & preserved
     with monkeypatch.context() as mp:
         captured: dict[str, object] = {}
 
@@ -588,7 +587,13 @@ async def test_deepseek_query_validation_and_count_clamping(monkeypatch):
 
         mp.setattr(httpx.AsyncClient, "post", mock_post)
         tool = _tool(provider="deepseek", api_key="deepseek-key")
-        for expected_query in ("搜" * 128, "🙂" * 128, "padded query"):
+        for expected_query in (
+            "DeepSeek Flash API vision reasoning tool calling context window input output "
+            "limits documentation and release notes October 2026 -site:example.com",
+            "搜" * 10_000,
+            "🙂" * 10_000,
+            "padded query",
+        ):
             await tool.execute(query=f"  {expected_query}  ", count=1)
             assert captured["query"] == expected_query
 
