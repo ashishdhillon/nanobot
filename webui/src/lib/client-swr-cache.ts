@@ -72,6 +72,21 @@ export interface KeyedSwrCache<T> {
   delete(key: string): void;
   /** Remove all keys completely and notify listeners. */
   clear(): void;
+  /** Snapshot of all currently cached keys. */
+  keys(): string[];
+}
+
+export interface ClientAutomationsChangeEvent {
+  bindingsChanged: boolean;
+  excludeSessionKey?: string;
+  deletedJobId?: string;
+  changedChatJobId?: string;
+}
+
+export interface ClientScopedRegistryOptions<T> {
+  onInvalidate?: (store: T) => void;
+  onSessionDeleted?: (store: T, sessionKey: string) => void;
+  onAutomationsChanged?: (store: T, event: ClientAutomationsChangeEvent) => void;
 }
 
 export interface ClientScopedRegistry<T> {
@@ -104,6 +119,8 @@ function makeEmptySnapshot<T>(invalidation = 0): SwrSnapshot<T> {
 }
 
 const clientInvalidators = new WeakMap<object, Set<() => void>>();
+const clientSessionDeleteHandlers = new WeakMap<object, Set<(sessionKey: string) => void>>();
+const clientAutomationsChangeHandlers = new WeakMap<object, Set<(event: ClientAutomationsChangeEvent) => void>>();
 
 /**
  * Register a callback invoked when `invalidateClientCaches(client)` runs (e.g. on `client.onReady`).
@@ -127,6 +144,59 @@ export function invalidateClientCaches(client: object): void {
   if (!set) return;
   for (const invalidator of [...set]) {
     invalidator();
+  }
+}
+
+/** Register a callback invoked whenever `deleteSession(client, sessionKey)` deletes a session (even while views are unmounted). */
+export function registerClientSessionDeleteHandler(
+  client: object,
+  handler: (sessionKey: string) => void,
+): () => void {
+  let set = clientSessionDeleteHandlers.get(client);
+  if (!set) {
+    set = new Set();
+    clientSessionDeleteHandlers.set(client, set);
+  }
+  set.add(handler);
+  return () => {
+    set?.delete(handler);
+  };
+}
+
+/** Notify all per-session caches registered for `client` that `sessionKey` was deleted. */
+export function notifyClientSessionDeleted(client: object, sessionKey: string): void {
+  const set = clientSessionDeleteHandlers.get(client);
+  if (!set) return;
+  for (const handler of [...set]) {
+    handler(sessionKey);
+  }
+}
+
+/** Register a callback invoked whenever automation mutations change jobs/bindings on `client` (even while views are unmounted). */
+export function registerClientAutomationsChangeHandler(
+  client: object,
+  handler: (event: ClientAutomationsChangeEvent) => void,
+): () => void {
+  let set = clientAutomationsChangeHandlers.get(client);
+  if (!set) {
+    set = new Set();
+    clientAutomationsChangeHandlers.set(client, set);
+  }
+  set.add(handler);
+  return () => {
+    set?.delete(handler);
+  };
+}
+
+/** Notify all automation caches registered for `client` that automations changed. */
+export function notifyClientAutomationsChanged(
+  client: object,
+  event: ClientAutomationsChangeEvent,
+): void {
+  const set = clientAutomationsChangeHandlers.get(client);
+  if (!set) return;
+  for (const handler of [...set]) {
+    handler(event);
   }
 }
 
@@ -571,24 +641,32 @@ export function createKeyedSwrCache<T>(options: KeyedSwrCacheOptions = {}): Keye
     invalidate,
     delete: remove,
     clear,
+    keys: () => [...entries.keys()],
   };
 }
 
 export function createClientScopedRegistry<T>(
   factory: (client: object) => T,
-  options?: { onInvalidate?: (store: T) => void },
+  options?: ClientScopedRegistryOptions<T>,
 ): ClientScopedRegistry<T> {
-  const stores = new WeakMap<object, { store: T; unregister?: () => void }>();
+  const stores = new WeakMap<object, { store: T; unregisters: Array<() => void> }>();
 
   return {
     get(client: object): T {
       const existing = stores.get(client);
       if (existing) return existing.store;
       const store = factory(client);
-      const unregister = options?.onInvalidate
-        ? registerClientCacheInvalidator(client, () => options.onInvalidate!(store))
-        : undefined;
-      stores.set(client, { store, unregister });
+      const unregisters: Array<() => void> = [];
+      if (options?.onInvalidate) {
+        unregisters.push(registerClientCacheInvalidator(client, () => options.onInvalidate!(store)));
+      }
+      if (options?.onSessionDeleted) {
+        unregisters.push(registerClientSessionDeleteHandler(client, (sessionKey) => options.onSessionDeleted!(store, sessionKey)));
+      }
+      if (options?.onAutomationsChanged) {
+        unregisters.push(registerClientAutomationsChangeHandler(client, (event) => options.onAutomationsChanged!(store, event)));
+      }
+      stores.set(client, { store, unregisters });
       return store;
     },
     peek(client: object): T | undefined {
@@ -597,24 +675,28 @@ export function createClientScopedRegistry<T>(
     delete(client: object): void {
       const existing = stores.get(client);
       if (!existing) return;
-      existing.unregister?.();
+      for (const unregister of existing.unregisters) unregister();
       stores.delete(client);
     },
   };
 }
 
 export function createClientSwrResource<T>(
-  options?: SwrResourceOptions,
+  options?: SwrResourceOptions & Omit<ClientScopedRegistryOptions<SwrResource<T>>, "onInvalidate">,
 ): ClientScopedRegistry<SwrResource<T>> {
   return createClientScopedRegistry(() => createSwrResource<T>(options), {
     onInvalidate: (store) => store.invalidate(),
+    onSessionDeleted: options?.onSessionDeleted,
+    onAutomationsChanged: options?.onAutomationsChanged,
   });
 }
 
 export function createClientKeyedSwrCache<T>(
-  options?: KeyedSwrCacheOptions,
+  options?: KeyedSwrCacheOptions & Omit<ClientScopedRegistryOptions<KeyedSwrCache<T>>, "onInvalidate">,
 ): ClientScopedRegistry<KeyedSwrCache<T>> {
   return createClientScopedRegistry(() => createKeyedSwrCache<T>(options), {
     onInvalidate: (store) => store.invalidate(),
+    onSessionDeleted: options?.onSessionDeleted,
+    onAutomationsChanged: options?.onAutomationsChanged,
   });
 }

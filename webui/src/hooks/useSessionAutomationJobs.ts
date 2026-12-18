@@ -22,6 +22,20 @@ const AUTOMATIONS_MAX_SESSIONS = 32;
 const sessionAutomationJobsRegistry = createClientKeyedSwrCache<SessionAutomationJob[]>({
   ttlMs: AUTOMATIONS_OPEN_TTL_MS,
   maxEntries: AUTOMATIONS_MAX_SESSIONS,
+  onSessionDeleted: (cache, sessionKey) => {
+    cache.delete(sessionKey);
+  },
+  onAutomationsChanged: (cache, event) => {
+    if (!event.excludeSessionKey) {
+      cache.invalidate();
+      return;
+    }
+    for (const key of cache.keys()) {
+      if (key !== event.excludeSessionKey) {
+        cache.invalidate(key);
+      }
+    }
+  },
 });
 
 export function patchSessionAutomationJobs(

@@ -27,7 +27,15 @@ function createAutomationCountsStore(): AutomationCountsStore {
 
 const automationCountsRegistry = createClientScopedRegistry<AutomationCountsStore>(
   createAutomationCountsStore,
-  { onInvalidate: (store) => store.resource.invalidate() },
+  {
+    onInvalidate: (store) => store.resource.invalidate(),
+    onAutomationsChanged: (store, event) => {
+      if (!event.bindingsChanged) return;
+      store.controller?.abort();
+      store.controller = null;
+      store.resource.clear();
+    },
+  },
 );
 
 export function useSessionAutomationCounts(getToken: () => string, enabled: boolean) {

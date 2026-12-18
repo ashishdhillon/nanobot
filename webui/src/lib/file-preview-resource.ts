@@ -81,6 +81,10 @@ const clientFilePreviewRegistry = createClientScopedRegistry<Map<string, Managed
       for (const resource of sessions.values()) resource.clear();
       sessions.clear();
     },
+    onSessionDeleted: (sessions, sessionKey) => {
+      sessions.get(sessionKey)?.clear();
+      sessions.delete(sessionKey);
+    },
   },
 );
 

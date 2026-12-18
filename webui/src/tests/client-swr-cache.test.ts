@@ -7,7 +7,11 @@ import {
   createKeyedSwrCache,
   createSwrResource,
   invalidateClientCaches,
+  notifyClientAutomationsChanged,
+  notifyClientSessionDeleted,
+  registerClientAutomationsChangeHandler,
   registerClientCacheInvalidator,
+  registerClientSessionDeleteHandler,
 } from "@/lib/client-swr-cache";
 
 function deferred<T>() {
@@ -163,5 +167,48 @@ describe("client-swr-cache", () => {
     invalidateClientCaches(clientA);
     expect(customInvalidated).toHaveBeenCalledTimes(1);
     expect(manualInvalidated).toHaveBeenCalledTimes(1);
+  });
+
+  it("delivers client-scoped session deletion and automation change events even when views are unmounted", () => {
+    const clientA = {};
+    const clientB = {};
+    const deletedKeys: string[] = [];
+    const automationEvents: Array<{ bindingsChanged: boolean; excludeSessionKey?: string }> = [];
+
+    const keyed = createClientKeyedSwrCache<string>({
+      onSessionDeleted: (cache, key) => {
+        deletedKeys.push(key);
+        cache.delete(key);
+      },
+      onAutomationsChanged: (cache, event) => {
+        automationEvents.push(event);
+        for (const key of cache.keys()) {
+          if (key !== event.excludeSessionKey) cache.invalidate(key);
+        }
+      },
+    });
+    const unregDelete = registerClientSessionDeleteHandler(clientA, (key) => deletedKeys.push(`manual:${key}`));
+    const unregAuto = registerClientAutomationsChangeHandler(clientA, (event) => automationEvents.push(event));
+
+    keyed.get(clientA).set("websocket:a", "A");
+    keyed.get(clientA).set("websocket:b", "B");
+    keyed.get(clientB).set("websocket:a", "other-client");
+
+    notifyClientAutomationsChanged(clientA, { bindingsChanged: false, excludeSessionKey: "websocket:a" });
+    expect(keyed.get(clientA).isFresh("websocket:a")).toBe(true);
+    expect(keyed.get(clientA).isFresh("websocket:b")).toBe(false);
+    expect(keyed.get(clientB).isFresh("websocket:a")).toBe(true);
+
+    notifyClientSessionDeleted(clientA, "websocket:a");
+    expect(keyed.get(clientA).peek("websocket:a")).toBeUndefined();
+    expect(keyed.get(clientB).peek("websocket:a")).toBe("other-client");
+    expect(deletedKeys).toEqual(["manual:websocket:a", "websocket:a"]);
+    expect(automationEvents).toHaveLength(2);
+
+    unregDelete();
+    unregAuto();
+    keyed.delete(clientA);
+    notifyClientSessionDeleted(clientA, "websocket:b");
+    expect(deletedKeys).toEqual(["manual:websocket:a", "websocket:a"]);
   });
 });

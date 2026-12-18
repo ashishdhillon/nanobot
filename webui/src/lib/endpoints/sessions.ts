@@ -2,6 +2,8 @@ import type {
   ChatSummary, SessionModelOptions, RecoveryState, SessionDeleteResult, SessionHandle,
   SidebarStatePayload, WorkspacesPayload, WorkspaceDirectoriesPayload, WorkspaceScopePayload,
 } from "../types";
+import { notifyClientAutomationsChanged, notifyClientSessionDeleted } from "../client-swr-cache";
+import { invalidateAutomationChatsCache, invalidateAutomationsCache } from "../settings-system-cache";
 import { normalizeSessionHandle } from "../session-handle";
 import { collectHistoryMatches, type HistorySearchHit, type HistorySearchPage } from "../history-search";
 import { isChannelChatAlias, isSessionKey } from "../session-identity";
@@ -102,7 +104,13 @@ export async function deleteSession(
     },
   );
   if (result.deleted) {
-    if (options?.confirmedAutomationIds?.length) notifyAutomationBindingsChanged();
+    notifyClientSessionDeleted(transport, key);
+    if (options?.confirmedAutomationIds?.length) {
+      invalidateAutomationsCache(transport);
+      invalidateAutomationChatsCache(transport);
+      notifyClientAutomationsChanged(transport, { bindingsChanged: true });
+      notifyAutomationBindingsChanged();
+    }
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent<{ key: string }>(SESSION_DELETED, { detail: { key } }));
     }

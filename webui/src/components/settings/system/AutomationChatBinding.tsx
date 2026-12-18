@@ -66,12 +66,12 @@ export function AutomationChatBinding({ job, token, chatNames, onSave, children 
   return <AutomationChatBindingView job={job} data={data} loadError={loadError}
     chatNames={chatNames} showBrandLogos={readLocalPreferences().brandLogos} onSave={onSave}
     onReload={() => setReload(value => value + 1)} onSaved={target => {
-      setData(previous => {
-        const next = previous ? { ...previous, current: target } : previous;
-        if (next && cache) cache.set(job.id, next);
-        return next;
-      });
-      cache?.invalidate(job.id);
+      const current = cache?.peek(job.id) ?? data;
+      if (current && cache) {
+        cache.set(job.id, { ...current, current: target });
+        cache.invalidate(job.id);
+      }
+      setData(previous => previous ? { ...previous, current: target } : previous);
       setReload(value => value + 1);
     }}>{children}</AutomationChatBindingView>;
 }

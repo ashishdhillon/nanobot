@@ -35,12 +35,21 @@ const availabilityCacheRegistry = createClientScopedRegistry<
   Map<string, FilePreviewAvailabilityCacheEntry>
 >(
   () => new Map(),
-  { onInvalidate: (entries) => entries.clear() },
+  {
+    onInvalidate: (entries) => entries.clear(),
+    onSessionDeleted: (entries, deletedKey) => clearSessionAvailabilityEntries(entries, deletedKey),
+  },
 );
 
 const fileMetadataCacheRegistry = createClientKeyedSwrCache<FileReferenceMetadata>({
   ttlMs: METADATA_TTL_MS,
   maxEntries: METADATA_MAX_ENTRIES,
+  onSessionDeleted: (cache, deletedKey) => {
+    const prefix = `${deletedKey}\0`;
+    for (const key of cache.keys()) {
+      if (key.startsWith(prefix)) cache.delete(key);
+    }
+  },
 });
 
 function sessionScopedKey(sessionKey: string, path: string): string {

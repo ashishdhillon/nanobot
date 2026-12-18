@@ -11,6 +11,7 @@ import { registerAppsCatalogRetry } from "@/components/settings/system/systemSet
 import type { SystemSettingsState } from "@/components/settings/system/useSystemSettingsState";
 import {
   AUTOMATION_BINDINGS_CHANGED,
+  AUTOMATIONS_CHANGED,
   fetchAutomations,
   fetchNanobotFeatures,
 } from "@/lib/api";
@@ -99,9 +100,14 @@ export function useSystemSettingsEffects({
       automationsResource.invalidate();
       invalidateAutomationChatsCache(client);
     };
+    const onAutomationsChanged = () => {
+      automationsResource.invalidate();
+    };
     window.addEventListener(AUTOMATION_BINDINGS_CHANGED, onAutomationBindingsChanged);
+    window.addEventListener(AUTOMATIONS_CHANGED, onAutomationsChanged);
     return () => {
       window.removeEventListener(AUTOMATION_BINDINGS_CHANGED, onAutomationBindingsChanged);
+      window.removeEventListener(AUTOMATIONS_CHANGED, onAutomationsChanged);
     };
   }, [automationsResource, client]);
 

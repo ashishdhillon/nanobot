@@ -1,15 +1,20 @@
-import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { useAutomaticModelAPI } from "@/components/settings/models/useAutomaticModelAPI";
 import { ModelIdPicker } from "@/components/settings/shared/ModelControls";
 import { AutomationChatBinding } from "@/components/settings/system/AutomationChatBinding";
+import { AutomationDetailDialog } from "@/components/settings/system/AutomationsSettings";
 import { AutomationRunDialog } from "@/components/settings/system/AutomationRunDialog";
+import { useSessionAutomationJobs } from "@/hooks/useSessionAutomationJobs";
+import { deleteSession, runAutomationAction } from "@/lib/api";
 import { invalidateAutomaticModelApiCache } from "@/lib/automatic-model-api-cache";
 import { invalidateClientCaches } from "@/lib/client-swr-cache";
 import { SETTINGS_CACHE_TTL_MS } from "@/lib/endpoints/settings";
+import { getClientFilePreviewResource } from "@/lib/file-preview-resource";
 import type { NanobotClient } from "@/lib/nanobot-client";
 import { invalidateProviderModelCatalog } from "@/lib/provider-model-catalog";
+import { automationChatsCache, automationsCache } from "@/lib/settings-system-cache";
 import type {
   AutomationChatsPayload,
   AutomationsPayload,
@@ -348,5 +353,146 @@ describe("Settings SWR caches", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     second.unmount();
     cleanup();
+  });
+
+  it("synchronizes unmounted automation caches across Chat <-> Automations and evicts unmounted session caches on deleteSession", async () => {
+    const client = makeClient();
+    const requestMutation = vi.mocked(client.requestMutation);
+    let jobs: SessionAutomationJob[] = [sampleJob];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/settings") return Promise.resolve(jsonResponse(settingsPayload()));
+      if (url === "/api/webui/automations") return Promise.resolve(jsonResponse({ jobs }));
+      if (url.includes("/api/sessions/") && url.endsWith("/automations")) {
+        return Promise.resolve(jsonResponse({ jobs }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Repro A (Chat -> Automations while SettingsView is unmounted):
+    const autoView = renderSettingsView({ client, initialSection: "automations", initialSettings: settingsPayload() });
+    await act(async () => {});
+    expect(automationsCache.peek(client)?.peek()?.jobs).toHaveLength(1);
+    autoView.unmount();
+
+    jobs = [];
+    requestMutation.mockResolvedValueOnce({ jobs: [] });
+    await runAutomationAction(client, "delete", sampleJob.id, { excludeSessionKey: "websocket:chat-1" });
+    expect(automationsCache.peek(client)?.peek()?.jobs).toEqual([]);
+
+    // Repro B (Automations -> Chat while SessionInfoPopover is unmounted):
+    jobs = [sampleJob];
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <ClientProvider client={client} token="tok">{children}</ClientProvider>
+    );
+    const popoverFirst = renderHook(
+      () => useSessionAutomationJobs(true, "tok", "websocket:chat-1", client),
+      { wrapper },
+    );
+    await waitFor(() => expect(popoverFirst.result.current.jobs).toHaveLength(1));
+    const beforeMutateCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/sessions/")).length;
+    popoverFirst.unmount();
+
+    const updatedJob = { ...sampleJob, enabled: false };
+    jobs = [updatedJob];
+    requestMutation.mockResolvedValueOnce({ jobs: [updatedJob] });
+    await runAutomationAction(client, "disable", sampleJob.id);
+
+    const popoverReopen = renderHook(
+      () => useSessionAutomationJobs(true, "tok", "websocket:chat-1", client),
+      { wrapper },
+    );
+    await waitFor(() => expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).includes("/api/sessions/")).length,
+    ).toBe(beforeMutateCalls + 1));
+    await waitFor(() => expect(popoverReopen.result.current.jobs[0]?.enabled).toBe(false));
+    popoverReopen.unmount();
+
+    // Defect #2: Unmounted per-session previews + session jobs + automations cache evicted on deleteSession.
+    const previewResource = getClientFilePreviewResource(client, "websocket:chat-1", async () => ({
+      kind: "text",
+      path: "/tmp/note.md",
+      relative_path: "note.md",
+      display_path: "note.md",
+      project_path: "/tmp",
+      size: 5,
+      language: "markdown",
+      content: "hello",
+      truncated: false,
+    }));
+    await previewResource.load("/tmp/note.md");
+    expect(previewResource.peek("/tmp/note.md")).toBeDefined();
+    expect(automationsCache.peek(client)?.isFresh()).toBe(true);
+
+    requestMutation.mockResolvedValueOnce({ deleted: true });
+    await deleteSession(client, "websocket:chat-1", { confirmedAutomationIds: [sampleJob.id] });
+    expect(previewResource.peek("/tmp/note.md")).toBeUndefined();
+    expect(automationsCache.peek(client)?.isFresh()).toBe(false);
+  });
+
+  it("keeps AutomationChatBinding cache invalidated after async onSaved under React 18 batching", async () => {
+    const client = makeClient();
+    const chat1 = { id: "websocket:chat-1", title: "Chat 1", channel: "websocket" };
+    const chat2 = { id: "websocket:chat-2", title: "Chat 2", channel: "websocket" };
+    let chatsCalls = 0;
+    let resolveReload!: (response: Response) => void;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/webui/automations/chats")) {
+        chatsCalls += 1;
+        if (chatsCalls === 1) {
+          return Promise.resolve(jsonResponse({
+            revision: "rev-1",
+            current: chat1,
+            chats: [chat1, chat2],
+          }));
+        }
+        return new Promise<Response>((resolve) => { resolveReload = resolve; });
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let resolveSave!: () => void;
+    const onSave = vi.fn(() => new Promise<void>((resolve) => { resolveSave = resolve; }));
+
+    render(
+      <ClientProvider client={client} token="tok">
+        <AutomationDetailDialog
+          open
+          token="tok"
+          job={sampleJob}
+          locale="en"
+          actionKey={null}
+          error={null}
+          onChangeChat={onSave}
+          onOpenChange={vi.fn()}
+          onAction={vi.fn()}
+          onRequestEdit={vi.fn()}
+          onRequestDelete={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    await waitFor(() => expect(chatsCalls).toBe(1));
+    expect(automationChatsCache.peek(client)?.isFresh(sampleJob.id)).toBe(true);
+
+    // Open Select and pick Chat 2, then confirm the change button.
+    const control = await screen.findByRole("combobox", { name: "Linked chat" });
+    await waitFor(() => expect(control).toBeEnabled());
+    fireEvent.keyDown(control, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: /Chat 2/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm change" }));
+    await act(async () => { resolveSave(); });
+
+    // Under React 18 batching, onSaved must keep the cache invalidated (not re-marked fresh) and trigger reload.
+    expect(automationChatsCache.peek(client)?.isFresh(sampleJob.id)).toBe(false);
+    expect(automationChatsCache.peek(client)?.peek(sampleJob.id)?.current?.id).toBe("websocket:chat-2");
+    await waitFor(() => expect(chatsCalls).toBe(2));
+
+    await act(async () => {
+      resolveReload(jsonResponse({ revision: "rev-2", current: chat2, chats: [chat1, chat2] }));
+    });
+    expect(automationChatsCache.peek(client)?.peek(sampleJob.id)?.revision).toBe("rev-2");
   });
 });

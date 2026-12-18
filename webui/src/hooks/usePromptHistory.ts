@@ -41,7 +41,14 @@ const promptIndexRegistry = createClientScopedRegistry<PromptIndexStore>(
     }),
     controllers: new Map(),
   }),
-  { onInvalidate: (store) => store.cache.invalidate() },
+  {
+    onInvalidate: (store) => store.cache.invalidate(),
+    onSessionDeleted: (store, deletedKey) => {
+      store.controllers.get(deletedKey)?.abort();
+      store.controllers.delete(deletedKey);
+      store.cache.delete(deletedKey);
+    },
+  },
 );
 
 const EMPTY_CACHE_SNAPSHOT = createKeyedSwrCache<CachedPromptIndex>().getSnapshot("");

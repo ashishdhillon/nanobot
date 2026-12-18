@@ -48,7 +48,15 @@ function createSubagentThreadStore(): SubagentThreadStore {
 
 const subagentThreadRegistry = createClientScopedRegistry<SubagentThreadStore>(
   createSubagentThreadStore,
-  { onInvalidate: (store) => store.cache.invalidate() },
+  {
+    onInvalidate: (store) => store.cache.invalidate(),
+    onSessionDeleted: (store, sessionKey) => {
+      const keys = store.keysBySession.get(sessionKey);
+      if (!keys) return;
+      for (const key of keys) store.cache.delete(key);
+      store.keysBySession.delete(sessionKey);
+    },
+  },
 );
 
 function subagentThreadCacheKey(sessionKey: string, taskId: string): string {

@@ -1,3 +1,9 @@
+import { notifyClientAutomationsChanged } from "../client-swr-cache";
+import {
+  automationsCache,
+  evictAutomationJobCaches,
+  invalidateAutomationChatsCache,
+} from "../settings-system-cache";
 import type {
   AutomationChatsPayload, AutomationChatUpdate, AutomationsPayload, AutomationUpdatePayload,
   SessionAutomationsPayload,
@@ -52,7 +58,10 @@ export async function fetchAutomationChats(token: string, id: string, signal?: A
 
 export async function changeAutomationChat(transport: WebUIMutationTransport, id: string, values: AutomationChatUpdate): Promise<AutomationsPayload> {
   const result = await mutation<AutomationsPayload>(transport, "automation.change_chat", { id, values });
+  invalidateAutomationChatsCache(transport, id);
+  notifyClientAutomationsChanged(transport, { bindingsChanged: true, changedChatJobId: id });
   notifyAutomationBindingsChanged();
+  automationsCache.peek(transport)?.set(result);
   return result;
 }
 
@@ -74,8 +83,15 @@ export async function runAutomationAction(
   options?: AutomationChangeEventDetail,
 ): Promise<AutomationsPayload> {
   const result = await mutation<AutomationsPayload>(transport, `automation.${action}`, { id });
+  if (action === "delete") evictAutomationJobCaches(transport, id);
+  notifyClientAutomationsChanged(transport, {
+    bindingsChanged: action === "delete",
+    excludeSessionKey: options?.excludeSessionKey,
+    deletedJobId: action === "delete" ? id : undefined,
+  });
   if (action === "delete") notifyAutomationBindingsChanged(options);
   notifyAutomationsChanged(options);
+  automationsCache.peek(transport)?.set(result);
   return result;
 }
 
@@ -86,6 +102,11 @@ export async function updateAutomation(
   options?: AutomationChangeEventDetail,
 ): Promise<AutomationsPayload> {
   const result = await mutation<AutomationsPayload>(transport, "automation.update", { id, values });
+  notifyClientAutomationsChanged(transport, {
+    bindingsChanged: false,
+    excludeSessionKey: options?.excludeSessionKey,
+  });
   notifyAutomationsChanged(options);
+  automationsCache.peek(transport)?.set(result);
   return result;
 }
